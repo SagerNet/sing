@@ -5,7 +5,6 @@ import (
 	"os"
 
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks/socks4"
@@ -141,11 +140,7 @@ type LazyAssociatePacketConn struct {
 
 func NewLazyAssociatePacketConn(conn net.Conn, underlying net.Conn) *LazyAssociatePacketConn {
 	return &LazyAssociatePacketConn{
-		AssociatePacketConn: AssociatePacketConn{
-			AbstractConn: conn,
-			conn:         bufio.NewExtendedConn(conn),
-			underlying:   underlying,
-		},
+		AssociatePacketConn: *NewAssociatePacketConn(conn, M.Socksaddr{}, underlying),
 	}
 }
 
