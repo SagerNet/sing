@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -78,6 +79,7 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 		})
 		defer func() {
 			if !stopContext() {
+				common.Close(result)
 				result = nil
 				err = ctx.Err()
 			}
