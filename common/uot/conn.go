@@ -33,7 +33,6 @@ func NewConn(conn net.Conn, request Request) *Conn {
 		Conn:        conn,
 		isConnect:   request.IsConnect,
 		destination: request.Destination,
-		writer:      bufio.NewVectorisedWriter(conn),
 	}
 }
 
@@ -109,6 +108,9 @@ func (c *Conn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	c.writeAccess.Lock()
 	defer c.writeAccess.Unlock()
 
+	if c.writer == nil {
+		c.writer = bufio.NewVectorisedWriter(c.Conn)
+	}
 	headerLen := 2
 	if !c.isConnect {
 		headerLen += AddrParser.AddrPortLen(destination)
