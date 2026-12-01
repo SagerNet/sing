@@ -69,7 +69,6 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 	conn.handlerAccess.RLock()
 	readWaitOptions := conn.readWaitOptions
 	handler := conn.handler
-	conn.handlerAccess.RUnlock()
 	var dataLen int
 	for _, bufferSlice := range bufferSlices {
 		dataLen += len(bufferSlice)
@@ -80,6 +79,7 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 	}
 	readWaitOptions.PostReturn(buffer)
 	if handler != nil {
+		conn.handlerAccess.RUnlock()
 		handler.NewPacketEx(buffer, destination)
 		return
 	}
@@ -94,6 +94,7 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 		packet.Buffer.Release()
 		N.PutPacketBuffer(packet)
 	}
+	conn.handlerAccess.RUnlock()
 }
 
 func (s *Service) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr, destination M.Socksaddr, userData any) {
