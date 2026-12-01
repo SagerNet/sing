@@ -174,7 +174,10 @@ func (c *natConn) SetTimeout(timeout time.Duration) bool {
 func (c *natConn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.doneChan)
-		common.Close(c.handler)
+		c.handlerAccess.RLock()
+		handler := c.handler
+		c.handlerAccess.RUnlock()
+		common.Close(handler)
 	})
 	return nil
 }
