@@ -16,6 +16,7 @@ type Manager interface {
 	Create(name string) (*os.File, error)
 	CreateTemp(pattern string) (*os.File, error)
 	Chown(name string) error
+	ChownFile(file *os.File) error
 	Mkdir(path string, perm os.FileMode) error
 	MkdirAll(path string, perm os.FileMode) error
 	Remove(path string) error
@@ -69,6 +70,14 @@ func Chown(ctx context.Context, name string) error {
 		return nil
 	}
 	return manager.Chown(name)
+}
+
+func ChownFile(ctx context.Context, file *os.File) error {
+	manager := service.FromContext[Manager](ctx)
+	if manager == nil {
+		return nil
+	}
+	return manager.ChownFile(file)
 }
 
 func Mkdir(ctx context.Context, path string, perm os.FileMode) error {

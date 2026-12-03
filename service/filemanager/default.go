@@ -104,6 +104,13 @@ func (m *defaultManager) Chown(path string) error {
 	return nil
 }
 
+func (m *defaultManager) ChownFile(file *os.File) error {
+	if m.chown {
+		return file.Chown(m.userID, m.groupID)
+	}
+	return nil
+}
+
 func (m *defaultManager) Mkdir(path string, perm os.FileMode) error {
 	path = m.BasePath(path)
 	err := os.Mkdir(path, perm)
