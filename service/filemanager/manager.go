@@ -13,6 +13,7 @@ type Manager interface {
 	BasePath(name string) string
 	TempPath() string
 	OpenFile(name string, flag int, perm os.FileMode) (*os.File, error)
+	OpenRoot(path string) (*Root, error)
 	Create(name string) (*os.File, error)
 	CreateTemp(pattern string) (*os.File, error)
 	Chown(name string) error
@@ -45,6 +46,18 @@ func OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (*os
 		return os.OpenFile(name, flag, perm)
 	}
 	return manager.OpenFile(name, flag, perm)
+}
+
+func OpenRoot(ctx context.Context, path string) (*Root, error) {
+	manager := service.FromContext[Manager](ctx)
+	if manager == nil {
+		root, err := os.OpenRoot(path)
+		if err != nil {
+			return nil, err
+		}
+		return &Root{Root: root}, nil
+	}
+	return manager.OpenRoot(path)
 }
 
 func Create(ctx context.Context, name string) (*os.File, error) {

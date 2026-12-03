@@ -64,6 +64,20 @@ func (m *defaultManager) OpenFile(name string, flag int, perm os.FileMode) (*os.
 	return file, nil
 }
 
+func (m *defaultManager) OpenRoot(path string) (*Root, error) {
+	path = m.BasePath(path)
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Root{
+		Root:    root,
+		chown:   m.chown,
+		userID:  m.userID,
+		groupID: m.groupID,
+	}, nil
+}
+
 func (m *defaultManager) Create(name string) (*os.File, error) {
 	name = m.BasePath(name)
 	file, err := os.Create(name)
