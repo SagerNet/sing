@@ -3,6 +3,7 @@ package udpnat
 import (
 	"context"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -15,9 +16,10 @@ import (
 )
 
 type Service struct {
-	cache   *freelru.Cache[netip.AddrPort, *natConn]
-	handler N.UDPConnectionHandlerEx
-	prepare PrepareFunc
+	cache      *freelru.Cache[netip.AddrPort, *natConn]
+	handler    N.UDPConnectionHandlerEx
+	prepare    PrepareFunc
+	queueBytes atomic.Int64
 }
 
 type PrepareFunc func(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc)
@@ -46,6 +48,14 @@ func New(handler N.UDPConnectionHandlerEx, prepare PrepareFunc, timeout time.Dur
 	}
 }
 
+func (s *Service) reserveQueue(size int) bool {
+	if s.queueBytes.Add(int64(size)) > serviceQueueBytes {
+		s.queueBytes.Add(-int64(size))
+		return false
+	}
+	return true
+}
+
 func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
 	conn, _, ok := s.cache.GetAndRefreshOrAdd(source.AddrPort(), func() (*natConn, bool) {
 		ok, ctx, writer, onClose := s.prepare(source, destination, userData)
@@ -53,10 +63,10 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 			return nil, false
 		}
 		newConn := &natConn{
-			cache:        s.cache,
+			service:      s,
 			writer:       writer,
 			localAddr:    source,
-			packetChan:   make(chan *N.PacketBuffer, 64),
+			queueSignal:  make(chan struct{}, 1),
 			doneChan:     make(chan struct{}),
 			readDeadline: pipe.MakeDeadline(),
 		}
@@ -66,34 +76,7 @@ func (s *Service) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinati
 	if !ok {
 		return
 	}
-	conn.handlerAccess.RLock()
-	readWaitOptions := conn.readWaitOptions
-	handler := conn.handler
-	conn.handlerAccess.RUnlock()
-	var dataLen int
-	for _, bufferSlice := range bufferSlices {
-		dataLen += len(bufferSlice)
-	}
-	buffer := readWaitOptions.NewBufferSize(dataLen)
-	for _, bufferSlice := range bufferSlices {
-		buffer.Write(bufferSlice)
-	}
-	readWaitOptions.PostReturn(buffer)
-	if handler != nil {
-		handler.NewPacketEx(buffer, destination)
-		return
-	}
-	packet := N.NewPacketBuffer()
-	*packet = N.PacketBuffer{
-		Buffer:      buffer,
-		Destination: destination,
-	}
-	select {
-	case conn.packetChan <- packet:
-	default:
-		packet.Buffer.Release()
-		N.PutPacketBuffer(packet)
-	}
+	conn.newPacket(bufferSlices, destination)
 }
 
 func (s *Service) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr, destination M.Socksaddr, userData any) {

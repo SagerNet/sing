@@ -1,36 +1,32 @@
 package udpnat
 
 import (
-	"net/netip"
+	"context"
 	"testing"
+	"time"
 
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/pipe"
-	"github.com/sagernet/sing/contrab/freelru"
-	"github.com/sagernet/sing/contrab/maphash"
 )
 
 func TestNatConnPacketBatchReadWaiter(t *testing.T) {
 	t.Parallel()
 
-	conn := &natConn{
-		writer:       testPacketWriter{},
-		packetChan:   make(chan *N.PacketBuffer, 3),
-		doneChan:     make(chan struct{}),
-		readDeadline: pipe.MakeDeadline(),
-	}
-	conn.InitializeReadWaiter(N.ReadWaitOptions{BatchSize: 2})
-	conn.packetChan <- testPacketBuffer("a", M.ParseSocksaddr("1.1.1.1:53"))
-	conn.packetChan <- testPacketBuffer("bb", M.ParseSocksaddr("2.2.2.2:53"))
-	conn.packetChan <- testPacketBuffer("ccc", M.ParseSocksaddr("3.3.3.3:53"))
+	handler := make(testConnectionHandler, 1)
+	service := New(handler, testPrepare(testPacketWriter{}), time.Minute, false)
+	source := M.ParseSocksaddr("10.0.0.1:1000")
+	service.NewPacket([][]byte{[]byte("a")}, source, M.ParseSocksaddr("1.1.1.1:53"), nil)
+	service.NewPacket([][]byte{[]byte("bb")}, source, M.ParseSocksaddr("2.2.2.2:53"), nil)
+	service.NewPacket([][]byte{[]byte("ccc")}, source, M.ParseSocksaddr("3.3.3.3:53"), nil)
+	conn := <-handler
 
-	readWaiter, created := conn.CreatePacketBatchReadWaiter()
+	readWaiter, created := bufio.CreatePacketBatchReadWaiter(conn)
 	if !created {
 		t.Fatal("CreatePacketBatchReadWaiter returned false")
 	}
+	readWaiter.InitializeReadWaiter(N.ReadWaitOptions{BatchSize: 2})
 	buffers, destinations, err := readWaiter.WaitReadPackets()
 	if err != nil {
 		t.Fatal(err)
@@ -51,9 +47,11 @@ func TestNatConnPacketBatchWriterCreator(t *testing.T) {
 	t.Parallel()
 
 	writer := &testPacketBatchWriter{}
-	cache := common.Must1(freelru.New[netip.AddrPort, *natConn](1, maphash.NewHasher[netip.AddrPort]().Hash32, false))
-	conn := &natConn{cache: cache, writer: writer}
-	batchWriter, created := conn.CreatePacketBatchWriter()
+	handler := make(testConnectionHandler, 1)
+	service := New(handler, testPrepare(writer), time.Minute, false)
+	service.NewPacket([][]byte{[]byte("a")}, M.ParseSocksaddr("10.0.0.1:1000"), M.ParseSocksaddr("1.1.1.1:53"), nil)
+	conn := <-handler
+	batchWriter, created := bufio.CreatePacketBatchWriter(conn)
 	if !created {
 		t.Fatal("CreatePacketBatchWriter returned false")
 	}
@@ -72,11 +70,16 @@ func TestNatConnPacketBatchWriterCreator(t *testing.T) {
 	}
 }
 
-func testPacketBuffer(data string, destination M.Socksaddr) *N.PacketBuffer {
-	packet := N.NewPacketBuffer()
-	packet.Buffer = buf.As([]byte(data)).ToOwned()
-	packet.Destination = destination
-	return packet
+type testConnectionHandler chan N.PacketConn
+
+func (h testConnectionHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	h <- conn
+}
+
+func testPrepare(writer N.PacketWriter) PrepareFunc {
+	return func(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+		return true, context.Background(), writer, nil
+	}
 }
 
 type testPacketWriter struct{}

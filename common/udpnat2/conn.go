@@ -3,7 +3,6 @@ package udpnat
 import (
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -15,7 +14,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
-	"github.com/sagernet/sing/contrab/freelru"
 )
 
 type Conn interface {
@@ -32,37 +30,118 @@ var (
 )
 
 type natConn struct {
-	cache           *freelru.Cache[netip.AddrPort, *natConn]
+	service         *Service
 	writer          N.PacketWriter
 	localAddr       M.Socksaddr
 	handlerAccess   sync.RWMutex
 	handler         N.UDPHandlerEx
-	packetChan      chan *N.PacketBuffer
+	readWaitOptions N.ReadWaitOptions
+	queueAccess     sync.Mutex
+	queue           []N.PacketBuffer
+	queueHead       int
+	queueBytes      int
+	queueClosed     bool
+	queueSignal     chan struct{}
 	closeOnce       sync.Once
 	doneChan        chan struct{}
 	readDeadline    pipe.Deadline
-	readWaitOptions N.ReadWaitOptions
+}
+
+func (c *natConn) newPacket(bufferSlices [][]byte, destination M.Socksaddr) {
+	var dataLen int
+	for _, bufferSlice := range bufferSlices {
+		dataLen += len(bufferSlice)
+	}
+	c.handlerAccess.RLock()
+	handler := c.handler
+	buffer := c.readWaitOptions.NewBufferSize(dataLen)
+	for _, bufferSlice := range bufferSlices {
+		buffer.Write(bufferSlice)
+	}
+	c.readWaitOptions.PostReturn(buffer)
+	if handler == nil {
+		c.enqueue(buffer, destination)
+	}
+	c.handlerAccess.RUnlock()
+	if handler != nil {
+		handler.NewPacketEx(buffer, destination)
+	}
+}
+
+func (c *natConn) enqueue(buffer *buf.Buffer, destination M.Socksaddr) {
+	size := buffer.Cap() + queuedPacketOverhead
+	c.queueAccess.Lock()
+	if c.queueClosed || c.queueBytes > 0 && c.queueBytes+size > sessionQueueBytes || !c.service.reserveQueue(size) {
+		c.queueAccess.Unlock()
+		buffer.Release()
+		return
+	}
+	if c.queueHead > 0 && len(c.queue) == cap(c.queue) && c.queueHead*2 >= len(c.queue) {
+		remaining := copy(c.queue, c.queue[c.queueHead:])
+		clear(c.queue[remaining:])
+		c.queue = c.queue[:remaining]
+		c.queueHead = 0
+	}
+	c.queue = append(c.queue, N.PacketBuffer{Buffer: buffer, Destination: destination})
+	c.queueBytes += size
+	c.queueAccess.Unlock()
+	select {
+	case c.queueSignal <- struct{}{}:
+	default:
+	}
+}
+
+func (c *natConn) dequeueLocked() N.PacketBuffer {
+	packet := c.queue[c.queueHead]
+	c.queue[c.queueHead] = N.PacketBuffer{}
+	c.queueHead++
+	if c.queueHead == len(c.queue) {
+		if cap(c.queue) > 256 {
+			c.queue = nil
+		} else {
+			c.queue = c.queue[:0]
+		}
+		c.queueHead = 0
+	}
+	size := packet.Buffer.Cap() + queuedPacketOverhead
+	c.queueBytes -= size
+	c.service.queueBytes.Add(-int64(size))
+	return packet
+}
+
+func (c *natConn) lockQueue() error {
+	for {
+		c.queueAccess.Lock()
+		if c.queueHead < len(c.queue) {
+			return nil
+		}
+		c.queueAccess.Unlock()
+		select {
+		case <-c.queueSignal:
+		case <-c.doneChan:
+			return io.ErrClosedPipe
+		case <-c.readDeadline.Wait():
+			return os.ErrDeadlineExceeded
+		}
+	}
 }
 
 func (c *natConn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error) {
-	select {
-	case p := <-c.packetChan:
-		_, err = buffer.ReadOnceFrom(p.Buffer)
-		destination := p.Destination
-		p.Buffer.Release()
-		N.PutPacketBuffer(p)
-		return destination, err
-	case <-c.doneChan:
-		return M.Socksaddr{}, io.ErrClosedPipe
-	case <-c.readDeadline.Wait():
-		return M.Socksaddr{}, os.ErrDeadlineExceeded
+	err = c.lockQueue()
+	if err != nil {
+		return
 	}
+	packet := c.dequeueLocked()
+	c.queueAccess.Unlock()
+	_, err = buffer.ReadOnceFrom(packet.Buffer)
+	packet.Buffer.Release()
+	return packet.Destination, err
 }
 
 func (c *natConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	err := c.writer.WritePacket(buffer, destination)
 	if err == nil {
-		c.cache.GetAndRefresh(c.localAddr.AddrPort())
+		c.service.cache.GetAndRefresh(c.localAddr.AddrPort())
 	}
 	return err
 }
@@ -83,7 +162,7 @@ type natPacketBatchWriter struct {
 func (w *natPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
 	err := w.writer.WritePacketBatch(buffers, destinations)
 	if err == nil {
-		w.conn.cache.GetAndRefresh(w.conn.localAddr.AddrPort())
+		w.conn.service.cache.GetAndRefresh(w.conn.localAddr.AddrPort())
 	}
 	return err
 }
@@ -100,17 +179,13 @@ func (c *natConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool
 }
 
 func (c *natConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
-	select {
-	case packet := <-c.packetChan:
-		buffer = c.readWaitOptions.Copy(packet.Buffer)
-		destination = packet.Destination
-		N.PutPacketBuffer(packet)
+	err = c.lockQueue()
+	if err != nil {
 		return
-	case <-c.doneChan:
-		return nil, M.Socksaddr{}, io.ErrClosedPipe
-	case <-c.readDeadline.Wait():
-		return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
 	}
+	packet := c.dequeueLocked()
+	c.queueAccess.Unlock()
+	return c.readWaitOptions.Copy(packet.Buffer), packet.Destination, nil
 }
 
 func (c *natConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
@@ -118,25 +193,21 @@ func (c *natConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) 
 }
 
 func (c *natConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
-	buffer, destination, err := c.WaitReadPacket()
+	err = c.lockQueue()
 	if err != nil {
-		return nil, nil, err
+		return
 	}
-	batchSize := c.readWaitOptions.BatchSize
-	if batchSize <= 0 {
-		batchSize = 1
+	count := min(max(c.readWaitOptions.BatchSize, 1), len(c.queue)-c.queueHead)
+	buffers = make([]*buf.Buffer, count)
+	destinations = make([]M.Socksaddr, count)
+	for index := range buffers {
+		packet := c.dequeueLocked()
+		buffers[index] = packet.Buffer
+		destinations[index] = packet.Destination
 	}
-	buffers = append(buffers, buffer)
-	destinations = append(destinations, destination)
-	for len(buffers) < batchSize {
-		select {
-		case packet := <-c.packetChan:
-			buffers = append(buffers, c.readWaitOptions.Copy(packet.Buffer))
-			destinations = append(destinations, packet.Destination)
-			N.PutPacketBuffer(packet)
-		default:
-			return
-		}
+	c.queueAccess.Unlock()
+	for index, buffer := range buffers {
+		buffers[index] = c.readWaitOptions.Copy(buffer)
 	}
 	return
 }
@@ -146,21 +217,26 @@ func (c *natConn) SetHandler(handler N.UDPHandlerEx) {
 	c.handler = handler
 	c.readWaitOptions = N.NewReadWaitOptions(nil, handler)
 	c.handlerAccess.Unlock()
-fetch:
-	for {
-		select {
-		case packet := <-c.packetChan:
-			c.handler.NewPacketEx(packet.Buffer, packet.Destination)
-			N.PutPacketBuffer(packet)
-			continue fetch
-		default:
-			break fetch
-		}
+	for _, packet := range c.drainQueue(false) {
+		handler.NewPacketEx(packet.Buffer, packet.Destination)
 	}
 }
 
+func (c *natConn) drainQueue(closeQueue bool) []N.PacketBuffer {
+	c.queueAccess.Lock()
+	defer c.queueAccess.Unlock()
+	if closeQueue {
+		c.queueClosed = true
+	}
+	packets := make([]N.PacketBuffer, 0, len(c.queue)-c.queueHead)
+	for c.queueHead < len(c.queue) {
+		packets = append(packets, c.dequeueLocked())
+	}
+	return packets
+}
+
 func (c *natConn) Timeout() time.Duration {
-	rawConn, lifetime, loaded := c.cache.PeekWithLifetime(c.localAddr.AddrPort())
+	rawConn, lifetime, loaded := c.service.cache.PeekWithLifetime(c.localAddr.AddrPort())
 	if !loaded || rawConn != c {
 		return 0
 	}
@@ -168,12 +244,15 @@ func (c *natConn) Timeout() time.Duration {
 }
 
 func (c *natConn) SetTimeout(timeout time.Duration) bool {
-	return c.cache.UpdateLifetime(c.localAddr.AddrPort(), c, timeout)
+	return c.service.cache.UpdateLifetime(c.localAddr.AddrPort(), c, timeout)
 }
 
 func (c *natConn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.doneChan)
+		for _, packet := range c.drainQueue(true) {
+			packet.Buffer.Release()
+		}
 		common.Close(c.handler)
 	})
 	return nil
