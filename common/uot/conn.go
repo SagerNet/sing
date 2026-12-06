@@ -15,8 +15,11 @@ import (
 )
 
 var (
-	_ N.NetPacketConn    = (*Conn)(nil)
-	_ N.PacketReadWaiter = (*Conn)(nil)
+	_ N.NetPacketConn              = (*Conn)(nil)
+	_ N.PacketReadWaiter           = (*Conn)(nil)
+	_ N.PacketBatchWriter          = (*Conn)(nil)
+	_ N.ConnectedPacketBatchWriter = (*Conn)(nil)
+	_ N.FrontHeadroom              = (*Conn)(nil)
 )
 
 type Conn struct {
@@ -76,7 +79,12 @@ func (c *Conn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *Conn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	err = c.WritePacket(buf.As(p), M.SocksaddrFromNet(addr))
+	destination := M.SocksaddrFromNet(addr)
+	headerLen := c.headerLen(destination)
+	buffer := buf.NewSize(headerLen + len(p))
+	buffer.Resize(headerLen, 0)
+	common.Must1(buffer.Write(p))
+	err = c.WritePacket(buffer, destination)
 	if err != nil {
 		return
 	}
@@ -105,27 +113,74 @@ func (c *Conn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err erro
 }
 
 func (c *Conn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	err := c.encodePacket(buffer, destination)
+	if err != nil {
+		buffer.Release()
+		return err
+	}
 	c.writeAccess.Lock()
 	defer c.writeAccess.Unlock()
+	return c.writeVectorised([]*buf.Buffer{buffer})
+}
 
-	if c.writer == nil {
-		c.writer = bufio.NewVectorisedWriter(c.Conn)
-	}
-	headerLen := 2
-	if !c.isConnect {
-		headerLen += AddrParser.AddrPortLen(destination)
-	}
-	header := buf.NewSize(headerLen)
-	if !c.isConnect {
-		err := AddrParser.WriteAddrPort(header, destination)
+func (c *Conn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	for index, buffer := range buffers {
+		err := c.encodePacket(buffer, destinations[index])
 		if err != nil {
-			header.Release()
-			buffer.Release()
+			buf.ReleaseMulti(buffers)
 			return err
 		}
 	}
-	common.Must(binary.Write(header, binary.BigEndian, uint16(buffer.Len())))
-	return c.writer.WriteVectorised([]*buf.Buffer{header, buffer})
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	return c.writeVectorised(buffers)
+}
+
+func (c *Conn) WriteConnectedPacketBatch(buffers []*buf.Buffer) error {
+	for _, buffer := range buffers {
+		err := c.encodePacket(buffer, c.destination)
+		if err != nil {
+			buf.ReleaseMulti(buffers)
+			return err
+		}
+	}
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	return c.writeVectorised(buffers)
+}
+
+func (c *Conn) headerLen(destination M.Socksaddr) int {
+	if c.isConnect {
+		return 2
+	}
+	return 2 + AddrParser.AddrPortLen(destination)
+}
+
+func (c *Conn) encodePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	payloadLen := buffer.Len()
+	header := buf.With(buffer.ExtendHeader(c.headerLen(destination)))
+	if !c.isConnect {
+		err := AddrParser.WriteAddrPort(header, destination)
+		if err != nil {
+			return err
+		}
+	}
+	binary.BigEndian.PutUint16(header.Extend(2), uint16(payloadLen))
+	return nil
+}
+
+func (c *Conn) writeVectorised(buffers []*buf.Buffer) error {
+	if c.writer == nil {
+		c.writer = bufio.NewVectorisedWriter(c.Conn)
+	}
+	return c.writer.WriteVectorised(buffers)
+}
+
+func (c *Conn) FrontHeadroom() int {
+	if c.isConnect {
+		return 2
+	}
+	return 2 + M.MaxSocksaddrLength
 }
 
 func (c *Conn) NeedAdditionalReadDeadline() bool {
