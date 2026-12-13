@@ -146,16 +146,19 @@ func HandleConnectionEx(
 		}
 		switch request.Command {
 		case socks4.CommandConnect:
-			if authenticator != nil && !authenticator.Verify(request.Username, "") {
-				err = socks4.WriteResponse(conn, socks4.Response{
-					ReplyCode: socks4.ReplyCodeRejectedOrFailed,
-				})
-				if err != nil {
-					return err
+			if authenticator != nil {
+				if !authenticator.Verify(request.Username, "") {
+					err = socks4.WriteResponse(conn, socks4.Response{
+						ReplyCode: socks4.ReplyCodeRejectedOrFailed,
+					})
+					if err != nil {
+						return err
+					}
+					return E.New("socks4: authentication failed, username=", request.Username)
 				}
-				return E.New("socks4: authentication failed, username=", request.Username)
+				ctx = auth.ContextWithUser(ctx, request.Username)
 			}
-			handler.NewConnectionEx(auth.ContextWithUser(ctx, request.Username), cachedConn(NewLazyConn(conn, version), reader), source, request.Destination, onClose)
+			handler.NewConnectionEx(ctx, cachedConn(NewLazyConn(conn, version), reader), source, request.Destination, onClose)
 			return nil
 		/*case CommandTorResolve, CommandTorResolvePTR:
 		if resolver == nil {
