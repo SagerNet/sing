@@ -130,7 +130,7 @@ func HandleConnectionEx(
 			}
 			return bufio.CopyConn(ctx, conn, serverConn)
 		} else {
-			err = handleHTTPConnection(ctx, handler, conn, request, source)
+			err = handleHTTPConnection(ctx, handler, conn, reader, request, source)
 			if err != nil {
 				return err
 			}
@@ -142,7 +142,9 @@ func handleHTTPConnection(
 	ctx context.Context,
 	handler N.TCPConnectionHandlerEx,
 	conn net.Conn,
-	request *http.Request, source M.Socksaddr,
+	reader *Reader,
+	request *http.Request,
+	source M.Socksaddr,
 ) error {
 	keepAlive := request.ProtoAtLeast(1, 1) && strings.TrimSpace(strings.ToLower(request.Header.Get("Proxy-Connection"))) == "keep-alive"
 	request.RequestURI = ""
@@ -166,12 +168,24 @@ func handleHTTPConnection(
 		request.Body = body
 	}
 
+	var watcher bufio.ReadErrorWatcher
 	var innerErr common.TypedValue[error]
 	httpClient := &http.Client{
 		Transport: &http.Transport{
 			DisableCompression: true,
 			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 				input, output := pipe.Pipe()
+				if body == nil {
+					go watcher.Watch(conn, reader.Reader, output)
+				} else {
+					body.onReadEnd = func(err error) {
+						if err == io.EOF {
+							go watcher.Watch(conn, reader.Reader, output)
+						} else {
+							output.Close()
+						}
+					}
+				}
 				go handler.NewConnectionEx(ctx, output, source, M.ParseSocksaddr(address).Unwrap(), innerErr.Store)
 				return input, nil
 			},
@@ -186,6 +200,9 @@ func handleHTTPConnection(
 	response, err := httpClient.Do(request.WithContext(requestCtx))
 	if err != nil {
 		cancel()
+		if readErr := watcher.Stop(); readErr != nil {
+			return readErr
+		}
 		return E.Errors(innerErr.Load(), err, responseWith(request, http.StatusBadGateway).Write(conn))
 	}
 
@@ -207,12 +224,14 @@ func handleHTTPConnection(
 	response.Close = !keepAlive
 
 	err = response.Write(conn)
+	cancel()
+	if readErr := watcher.Stop(); readErr != nil {
+		return readErr
+	}
 	if err != nil {
-		cancel()
 		return E.Errors(innerErr.Load(), err)
 	}
 
-	cancel()
 	if keepAlive && body != nil {
 		var drained bool
 		drained, err = body.discard()
@@ -230,9 +249,10 @@ func handleHTTPConnection(
 const maxDiscardRequestBody = 256 << 10
 
 type requestBody struct {
-	access sync.Mutex
-	body   io.ReadCloser
-	closed bool
+	access    sync.Mutex
+	body      io.ReadCloser
+	onReadEnd func(error)
+	closed    bool
 }
 
 func (b *requestBody) Read(p []byte) (int, error) {
@@ -241,7 +261,12 @@ func (b *requestBody) Read(p []byte) (int, error) {
 	if b.closed {
 		return 0, http.ErrBodyReadAfterClose
 	}
-	return b.body.Read(p)
+	n, err := b.body.Read(p)
+	if err != nil && b.onReadEnd != nil {
+		b.onReadEnd(err)
+		b.onReadEnd = nil
+	}
+	return n, err
 }
 
 func (b *requestBody) Close() error {
