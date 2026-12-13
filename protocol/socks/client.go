@@ -158,6 +158,10 @@ func (c *Client) DialContext(ctx context.Context, network string, address M.Sock
 		if command == socks5.CommandConnect {
 			return tcpConn, nil
 		}
+		if response.Bind.Addr.IsUnspecified() {
+			response.Bind.Addr = c.serverAddr.Addr
+			response.Bind.Fqdn = c.serverAddr.Fqdn
+		}
 		var udpConn net.Conn
 		udpConn, err = c.dialer.DialContext(ctx, N.NetworkUDP, response.Bind)
 		if err != nil {
