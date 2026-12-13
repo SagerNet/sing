@@ -171,8 +171,12 @@ type VectorisedPacketReadWaitCreator interface {
 	CreateVectorisedPacketReadWaiter() (PacketBatchReadWaiter, bool)
 }
 
-type SyscallReader interface {
+type syscallReader interface {
 	SyscallConnForRead() syscall.RawConn
+}
+
+type SyscallReader interface {
+	syscallReader
 	HandleSyscallReadError(inputErr error) ([]byte, error)
 }
 
@@ -180,7 +184,7 @@ func SyscallAvailableForRead(reader io.Reader) bool {
 	if _, ok := reader.(syscall.Conn); ok {
 		return true
 	}
-	if _, ok := reader.(SyscallReader); ok {
+	if _, ok := reader.(syscallReader); ok {
 		return true
 	}
 	if u, ok := reader.(ReaderWithUpstream); !ok || !u.ReaderReplaceable() {
@@ -200,8 +204,9 @@ func SyscallConnForRead(reader io.Reader) (SyscallReader, syscall.RawConn) {
 		conn, _ := c.SyscallConn()
 		return nil, conn
 	}
-	if c, ok := reader.(SyscallReader); ok {
-		return c, c.SyscallConnForRead()
+	if c, ok := reader.(syscallReader); ok {
+		handler, _ := reader.(SyscallReader)
+		return handler, c.SyscallConnForRead()
 	}
 	if u, ok := reader.(ReaderWithUpstream); !ok || !u.ReaderReplaceable() {
 		return nil, nil
