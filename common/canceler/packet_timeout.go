@@ -14,10 +14,11 @@ import (
 
 type TimeoutPacketConn struct {
 	N.PacketConn
-	access  sync.RWMutex
-	timeout time.Duration
-	cancel  context.CancelCauseFunc
-	active  time.Time
+	access       sync.RWMutex
+	timeout      time.Duration
+	readDeadline time.Time
+	cancel       context.CancelCauseFunc
+	active       time.Time
 }
 
 func NewTimeoutPacketConn(ctx context.Context, conn N.PacketConn, timeout time.Duration) (context.Context, PacketConn) {
@@ -39,12 +40,7 @@ func (c *TimeoutPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksa
 		if err == nil {
 			c.updateActive()
 			return
-		} else if E.IsTimeout(err) {
-			if c.isInactive() {
-				c.cancel(err)
-				return
-			}
-		} else {
+		} else if !E.IsTimeout(err) || c.handleReadTimeout(err) {
 			return
 		}
 	}
@@ -71,10 +67,21 @@ func (c *TimeoutPacketConn) SetTimeout(timeout time.Duration) bool {
 	return c.PacketConn.SetReadDeadline(time.Now()) == nil
 }
 
+func (c *TimeoutPacketConn) SetReadDeadline(t time.Time) error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	c.readDeadline = t
+	return c.PacketConn.SetReadDeadline(time.Now())
+}
+
 func (c *TimeoutPacketConn) setReadDeadline() error {
 	c.access.RLock()
 	defer c.access.RUnlock()
-	return c.PacketConn.SetReadDeadline(time.Now().Add(c.timeout))
+	deadline := time.Now().Add(c.timeout)
+	if !c.readDeadline.IsZero() && c.readDeadline.Before(deadline) {
+		deadline = c.readDeadline
+	}
+	return c.PacketConn.SetReadDeadline(deadline)
 }
 
 func (c *TimeoutPacketConn) updateActive() {
@@ -83,10 +90,18 @@ func (c *TimeoutPacketConn) updateActive() {
 	c.access.Unlock()
 }
 
-func (c *TimeoutPacketConn) isInactive() bool {
+func (c *TimeoutPacketConn) handleReadTimeout(err error) bool {
 	c.access.RLock()
 	defer c.access.RUnlock()
-	return time.Since(c.active) > c.timeout
+	now := time.Now()
+	if !c.readDeadline.IsZero() && !now.Before(c.readDeadline) {
+		return true
+	}
+	if now.Sub(c.active) > c.timeout {
+		c.cancel(err)
+		return true
+	}
+	return false
 }
 
 func (c *TimeoutPacketConn) Close() error {

@@ -60,12 +60,7 @@ func (w *timeoutPacketReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destinat
 		if err == nil {
 			w.updateActive()
 			return
-		} else if E.IsTimeout(err) {
-			if w.isInactive() {
-				w.cancel(err)
-				return
-			}
-		} else {
+		} else if !E.IsTimeout(err) || w.handleReadTimeout(err) {
 			return
 		}
 	}
