@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (w *syscallPacketBatchReadWaiter) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
+func (w *syscallPacketBatchReadWaiter) readPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
 	err = w.read()
 	if err != nil {
 		return

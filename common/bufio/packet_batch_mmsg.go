@@ -4,6 +4,7 @@ package bufio
 
 import (
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"sync"
@@ -41,8 +42,11 @@ type syscallPacketBatchReadWaiter struct {
 	buffers      []*buf.Buffer
 	destinations []M.Socksaddr
 	names        []unix.RawSockaddrAny
-	iovecs       []unix.Iovec
+	iovecs       [][2]unix.Iovec
 	msgvec       []mmsghdr
+	readIndex    int
+	controls     [][]byte
+	overflow     []*buf.Buffer
 	options      N.ReadWaitOptions
 }
 
@@ -78,12 +82,29 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 		options.BatchSize = DefaultPacketReadBatchSize
 	}
 	w.options = options
-	w.buffers = make([]*buf.Buffer, options.BatchSize)
+	w.readIndex = 0
+	if w.configureGRO(!w.connected && options.UDPGRO) {
+		options.BatchSize = min(options.BatchSize, DefaultBatchSize)
+		w.controls = make([][]byte, options.BatchSize)
+		controlData := make([][128]byte, options.BatchSize)
+		for i := range w.controls {
+			w.controls[i] = controlData[i][:]
+		}
+	} else {
+		w.controls = nil
+	}
+	if w.controls != nil && options.MTU+options.ReadOverhead < math.MaxUint16 {
+		w.buffers = make([]*buf.Buffer, 2*options.BatchSize)
+		w.overflow = w.buffers[options.BatchSize:]
+	} else {
+		w.buffers = make([]*buf.Buffer, options.BatchSize)
+		w.overflow = nil
+	}
 	if !w.connected {
 		w.destinations = make([]M.Socksaddr, options.BatchSize)
 		w.names = make([]unix.RawSockaddrAny, options.BatchSize)
 	}
-	w.iovecs = make([]unix.Iovec, options.BatchSize)
+	w.iovecs = make([][2]unix.Iovec, options.BatchSize)
 	w.msgvec = make([]mmsghdr, options.BatchSize)
 	w.readFunc = func(fd uintptr) (done bool) {
 		if w.probe {
@@ -97,21 +118,43 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 				return true
 			}
 		}
+		if w.controls != nil {
+			if w.released {
+				w.msgvec = w.msgvec[:1]
+			} else if w.readN == len(w.msgvec) {
+				w.msgvec = w.msgvec[:min(2*w.readN, cap(w.msgvec))]
+			}
+		}
 		for i := range w.msgvec {
 			buffer := w.buffers[i]
 			if buffer == nil {
 				buffer = w.options.NewPacketBuffer()
 				w.buffers[i] = buffer
 			}
-			w.iovecs[i] = buffer.Iovec(buffer.FreeLen())
+			w.iovecs[i][0] = buffer.Iovec(buffer.FreeLen())
 			w.msgvec[i] = mmsghdr{}
 			if !w.connected {
 				w.names[i] = unix.RawSockaddrAny{}
 				w.msgvec[i].msgHdr.Name = (*byte)(unsafe.Pointer(&w.names[i]))
 				w.msgvec[i].msgHdr.Namelen = unix.SizeofSockaddrAny
 			}
-			w.msgvec[i].msgHdr.Iov = &w.iovecs[i]
+			w.msgvec[i].msgHdr.Iov = &w.iovecs[i][0]
 			w.msgvec[i].msgHdr.SetIovlen(1)
+			if w.overflow != nil {
+				overflow := w.overflow[i]
+				if overflow == nil {
+					overflow = w.options.NewBufferSize(math.MaxUint16)
+					overflow.Advance(buffer.FreeLen())
+					w.overflow[i] = overflow
+				}
+				w.iovecs[i][1] = overflow.Iovec(overflow.FreeLen())
+				w.msgvec[i].msgHdr.SetIovlen(2)
+			}
+			if w.controls != nil {
+				controlData := w.controls[i][:cap(w.controls[i])]
+				w.msgvec[i].msgHdr.Control = &controlData[0]
+				w.msgvec[i].msgHdr.SetControllen(len(controlData))
+			}
 		}
 		w.released = false
 		for {
@@ -139,8 +182,20 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 		}
 		for i := 0; i < w.readN; i++ {
 			buffer := w.buffers[i]
-			buffer.Truncate(int(w.msgvec[i].msgLen))
+			size := int(w.msgvec[i].msgLen)
+			if size > buffer.FreeLen() {
+				overflow := w.overflow[i]
+				copy(overflow.ExtendHeader(buffer.FreeLen()), buffer.FreeBytes())
+				buffer.Release()
+				buffer = overflow
+				w.buffers[i] = overflow
+				w.overflow[i] = nil
+			}
+			buffer.Truncate(size)
 			w.options.PostReturn(buffer)
+			if w.controls != nil {
+				w.controls[i] = w.controls[i][:w.msgvec[i].msgHdr.Controllen]
+			}
 			if !w.connected {
 				w.destinations[i] = M.SocksaddrFromRawSockaddrAny(&w.names[i])
 			}

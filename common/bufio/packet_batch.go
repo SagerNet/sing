@@ -7,6 +7,34 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+func NewPacketBatchReadWaiter(reader N.PacketReader) N.PacketBatchReadWaiter {
+	if waiter, created := CreatePacketBatchReadWaiter(reader); created {
+		return waiter
+	}
+	return &fallbackPacketBatchReadWaiter{reader: reader}
+}
+
+type fallbackPacketBatchReadWaiter struct {
+	reader  N.PacketReader
+	options N.ReadWaitOptions
+}
+
+func (w *fallbackPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) bool {
+	w.options = options
+	return false
+}
+
+func (w *fallbackPacketBatchReadWaiter) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	buffer := w.options.NewPacketBuffer()
+	destination, err := w.reader.ReadPacket(buffer)
+	if err != nil {
+		buffer.Release()
+		return nil, nil, err
+	}
+	w.options.PostReturn(buffer)
+	return []*buf.Buffer{buffer}, []M.Socksaddr{destination}, nil
+}
+
 func CreatePacketBatchWriter(writer N.PacketWriter) (N.PacketBatchWriter, bool) {
 	if batchCreator, isBatchCreator := writer.(N.PacketBatchWriteCreator); isBatchCreator {
 		return batchCreator.CreatePacketBatchWriter()

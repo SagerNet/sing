@@ -20,6 +20,7 @@ type ReadWaitOptions struct {
 	ReadOverhead   int
 	IncreaseBuffer bool
 	BatchSize      int
+	UDPGRO         bool
 }
 
 func NewReadWaitOptions(source any, destination any) ReadWaitOptions {

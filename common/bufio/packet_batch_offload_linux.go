@@ -5,6 +5,10 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/control"
+	M "github.com/sagernet/sing/common/metadata"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -84,4 +88,78 @@ func (o *syscallPacketBatchOffload) send(descriptor int, messages []mmsghdr, fla
 		sent += o.counts[index]
 	}
 	return sent, 0
+}
+
+func (w *syscallPacketBatchReadWaiter) configureGRO(enabled bool) bool {
+	if enabled == (w.controls != nil) {
+		return enabled
+	}
+	value := 0
+	if enabled {
+		value = 1
+	}
+	err := control.Raw(w.rawConn, func(fd uintptr) error {
+		return unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, value)
+	})
+	if err != nil {
+		return w.controls != nil
+	}
+	return enabled
+}
+
+func (w *syscallPacketBatchReadWaiter) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	if w.controls == nil {
+		return w.readPackets()
+	}
+	if w.readIndex == w.readN {
+		w.readIndex = 0
+		if err := w.read(); err != nil {
+			return nil, nil, err
+		}
+	}
+	var segmentSizes [DefaultBatchSize]int
+	count := 0
+	for i := w.readIndex; i < w.readN && count < w.options.BatchSize; i++ {
+		segmentSize := groSegmentSize(w.controls[i])
+		segmentSizes[i] = segmentSize
+		if segmentSize == 0 || w.buffers[i].Len() <= segmentSize {
+			count++
+		} else {
+			count += (w.buffers[i].Len() + segmentSize - 1) / segmentSize
+		}
+	}
+	count = min(count, w.options.BatchSize)
+	buffers := make([]*buf.Buffer, count)
+	destinations := make([]M.Socksaddr, count)
+	for i := range buffers {
+		packet := w.buffers[w.readIndex]
+		destinations[i] = w.destinations[w.readIndex]
+		segmentSize := segmentSizes[w.readIndex]
+		if segmentSize > 0 && packet.Len() > segmentSize {
+			segment := w.options.NewBufferSize(segmentSize)
+			copy(segment.Extend(segmentSize), packet.To(segmentSize))
+			w.options.PostReturn(segment)
+			buffers[i] = segment
+			packet.Advance(segmentSize)
+		} else {
+			buffers[i] = packet
+			w.buffers[w.readIndex] = nil
+			w.readIndex++
+		}
+	}
+	return buffers, destinations, nil
+}
+
+func groSegmentSize(data []byte) int {
+	for len(data) >= unix.CmsgLen(0) {
+		header, value, rest, err := unix.ParseOneSocketControlMessage(data)
+		if err != nil {
+			break
+		}
+		if header.Level == unix.IPPROTO_UDP && header.Type == unix.UDP_GRO && len(value) >= 4 {
+			return int(binary.NativeEndian.Uint32(value))
+		}
+		data = rest
+	}
+	return 0
 }
