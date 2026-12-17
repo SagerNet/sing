@@ -2,8 +2,12 @@ package bufio
 
 import (
 	"encoding/binary"
+	"math"
 	"syscall"
 	"unsafe"
+
+	"github.com/sagernet/sing/common/control"
+	N "github.com/sagernet/sing/common/network"
 
 	"golang.org/x/sys/unix"
 )
@@ -84,4 +88,37 @@ func (o *syscallPacketBatchOffload) send(descriptor int, messages []mmsghdr, fla
 		sent += o.counts[index]
 	}
 	return sent, 0
+}
+
+func (w *syscallPacketBatchReadWaiter) enableGRO(options *N.ReadWaitOptions) {
+	err := control.Raw(w.rawConn, func(fd uintptr) error {
+		return unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
+	})
+	if err != nil {
+		return
+	}
+	options.MTU = math.MaxUint16
+	options.BatchSize = DefaultBatchSize
+	w.controls = make([][]byte, options.BatchSize)
+	for index := range w.controls {
+		w.controls[index] = make([]byte, 128)
+	}
+}
+
+func (w *syscallPacketBatchReadWaiter) groSegmentSize(index int) int {
+	if w.controls == nil {
+		return 0
+	}
+	data := w.controls[index]
+	for len(data) >= unix.CmsgLen(0) {
+		header, value, rest, err := unix.ParseOneSocketControlMessage(data)
+		if err != nil {
+			break
+		}
+		if header.Level == unix.IPPROTO_UDP && header.Type == unix.UDP_GRO && len(value) >= 4 {
+			return int(binary.NativeEndian.Uint32(value))
+		}
+		data = rest
+	}
+	return 0
 }

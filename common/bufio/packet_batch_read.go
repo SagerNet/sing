@@ -4,12 +4,15 @@ package bufio
 
 import (
 	"io"
+	"net"
+	"slices"
 	"syscall"
 	"unsafe"
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	"golang.org/x/sys/unix"
 )
@@ -82,6 +85,63 @@ func peekPacket(fd int, buffer *[1]byte) syscall.Errno {
 		_, _, errno := unix.Syscall6(unix.SYS_RECVFROM, uintptr(fd), uintptr(unsafe.Pointer(&buffer[0])), 1, unix.MSG_PEEK, 0, 0)
 		if errno != syscall.EINTR {
 			return errno
+		}
+	}
+}
+
+func newSyscallUDPReceiver(conn *net.UDPConn, options N.ReadWaitOptions) udpReceiver {
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	reader := &syscallPacketBatchReadWaiter{rawConn: rawConn}
+	if remote := conn.RemoteAddr(); remote != nil {
+		reader.connected = true
+		reader.destination = M.SocksaddrFromNet(remote).Unwrap()
+	}
+	reader.enableGRO(&options)
+	reader.InitializeReadWaiter(options)
+	return reader.receive
+}
+
+func (w *syscallPacketBatchReadWaiter) receive(handle func([]N.PacketBuffer)) error {
+	defer w.releaseBuffers()
+	packets := make([]N.PacketBuffer, 0, DefaultPacketReadBatchSize)
+	flush := func() {
+		handle(packets)
+		clear(packets)
+		packets = packets[:0]
+	}
+	emit := func(buffer *buf.Buffer, source M.Socksaddr) {
+		packets = append(packets, N.PacketBuffer{Buffer: buffer, Destination: source})
+		if len(packets) == cap(packets) {
+			flush()
+		}
+	}
+	for {
+		err := w.read()
+		if err != nil {
+			return err
+		}
+		for index, buffer := range w.buffers[:w.readN] {
+			source := w.destination
+			if !w.connected {
+				source = w.destinations[index]
+			}
+			segmentSize := w.groSegmentSize(index)
+			if segmentSize == 0 || segmentSize >= buffer.Len() {
+				emit(buffer, source)
+			} else {
+				for segment := range slices.Chunk(buffer.Bytes(), segmentSize) {
+					emit(buf.As(segment), source)
+				}
+			}
+		}
+		if len(packets) > 0 {
+			flush()
+		}
+		for _, buffer := range w.buffers[:w.readN] {
+			buffer.Reset()
 		}
 	}
 }

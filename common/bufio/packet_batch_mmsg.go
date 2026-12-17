@@ -43,6 +43,7 @@ type syscallPacketBatchReadWaiter struct {
 	names        []unix.RawSockaddrAny
 	iovecs       []unix.Iovec
 	msgvec       []mmsghdr
+	controls     [][]byte
 	options      N.ReadWaitOptions
 }
 
@@ -97,6 +98,13 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 				return true
 			}
 		}
+		if w.controls != nil {
+			if w.released {
+				w.msgvec = w.msgvec[:1]
+			} else if w.readN == len(w.msgvec) {
+				w.msgvec = w.msgvec[:min(2*w.readN, cap(w.msgvec))]
+			}
+		}
 		for i := range w.msgvec {
 			buffer := w.buffers[i]
 			if buffer == nil {
@@ -112,6 +120,11 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 			}
 			w.msgvec[i].msgHdr.Iov = &w.iovecs[i]
 			w.msgvec[i].msgHdr.SetIovlen(1)
+			if w.controls != nil {
+				controlData := w.controls[i][:cap(w.controls[i])]
+				w.msgvec[i].msgHdr.Control = &controlData[0]
+				w.msgvec[i].msgHdr.SetControllen(len(controlData))
+			}
 		}
 		w.released = false
 		for {
@@ -141,6 +154,9 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 			buffer := w.buffers[i]
 			buffer.Truncate(int(w.msgvec[i].msgLen))
 			w.options.PostReturn(buffer)
+			if w.controls != nil {
+				w.controls[i] = w.controls[i][:w.msgvec[i].msgHdr.Controllen]
+			}
 			if !w.connected {
 				w.destinations[i] = M.SocksaddrFromRawSockaddrAny(&w.names[i])
 			}
@@ -154,6 +170,8 @@ var (
 	_ N.PacketBatchWriter          = (*syscallPacketBatchWriter)(nil)
 	_ N.ConnectedPacketBatchWriter = (*syscallPacketBatchWriter)(nil)
 )
+
+type syscallConnectedPacketBatchWriter = syscallPacketBatchWriter
 
 type syscallPacketBatchWriter struct {
 	offload        syscallPacketBatchOffload
@@ -197,9 +215,17 @@ func createSyscallConnectedPacketBatchWriter(writer any) (N.ConnectedPacketBatch
 }
 
 func (w *syscallPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	defer buf.ReleaseMulti(buffers)
+	return w.sendPacketBatch(buffers, destinations, netip.AddrPort{})
+}
+
+func (w *syscallPacketBatchWriter) sendTo(buffers []*buf.Buffer, destination netip.AddrPort) error {
+	return w.sendPacketBatch(buffers, nil, destination)
+}
+
+func (w *syscallPacketBatchWriter) sendPacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr, destination netip.AddrPort) error {
 	w.access.Lock()
 	defer w.access.Unlock()
-	defer buf.ReleaseMulti(buffers)
 	if !w.localAddr.IsValid() {
 		err := control.Raw(w.rawConn, func(fd uintptr) error {
 			name, err := unix.Getsockname(int(fd))
@@ -230,7 +256,10 @@ func (w *syscallPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, desti
 		iovecs[i] = unix.Iovec{}
 		msgvec[i] = mmsghdr{}
 		msgvec[i].msgHdr.Name = (*byte)(unsafe.Pointer(&names[i]))
-		msgvec[i].msgHdr.Namelen = M.AddrPortToRawSockaddrAny(&names[i], destinations[i].AddrPort(), w.localAddr.Addr().Is6())
+		if destinations != nil {
+			destination = destinations[i].AddrPort()
+		}
+		msgvec[i].msgHdr.Namelen = M.AddrPortToRawSockaddrAny(&names[i], destination, w.localAddr.Addr().Is6())
 		if !buffer.IsEmpty() {
 			iovecs[i] = buffer.Iovec(buffer.Len())
 			msgvec[i].msgHdr.Iov = &iovecs[i]
@@ -249,9 +278,13 @@ func (w *syscallPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, desti
 }
 
 func (w *syscallPacketBatchWriter) WriteConnectedPacketBatch(buffers []*buf.Buffer) error {
+	defer buf.ReleaseMulti(buffers)
+	return w.sendConnectedPacketBatch(buffers)
+}
+
+func (w *syscallPacketBatchWriter) sendConnectedPacketBatch(buffers []*buf.Buffer) error {
 	w.access.Lock()
 	defer w.access.Unlock()
-	defer buf.ReleaseMulti(buffers)
 	iovecs := growSlice(w.iovecs, len(buffers))
 	msgvec := growSlice(w.msgvec, len(buffers))
 	defer func() {

@@ -4,8 +4,11 @@ package bufio
 
 import (
 	"io"
+	"net"
+	"net/netip"
 	"syscall"
 
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -50,4 +53,21 @@ func syscallPacketBatchPeerDestination(rawConn syscall.RawConn) (M.Socksaddr, bo
 		return nil
 	})
 	return destination, err == nil && destination.IsValid()
+}
+
+func newSyscallUDPSender(conn *net.UDPConn) udpSender {
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	if conn.RemoteAddr() != nil {
+		writer := &syscallConnectedPacketBatchWriter{rawConn: rawConn}
+		writer.writeFunc = writer.write
+		return func(buffers []*buf.Buffer, _ netip.AddrPort) error {
+			return writer.sendConnectedPacketBatch(buffers)
+		}
+	}
+	writer := &syscallPacketBatchWriter{rawConn: rawConn}
+	writer.writeFunc = writer.write
+	return writer.sendTo
 }

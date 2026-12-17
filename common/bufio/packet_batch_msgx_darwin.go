@@ -185,9 +185,13 @@ func createSyscallConnectedPacketBatchWriter(writer any) (N.ConnectedPacketBatch
 }
 
 func (w *syscallConnectedPacketBatchWriter) WriteConnectedPacketBatch(buffers []*buf.Buffer) error {
+	defer buf.ReleaseMulti(buffers)
+	return w.sendConnectedPacketBatch(buffers)
+}
+
+func (w *syscallConnectedPacketBatchWriter) sendConnectedPacketBatch(buffers []*buf.Buffer) error {
 	w.access.Lock()
 	defer w.access.Unlock()
-	defer buf.ReleaseMulti(buffers)
 	iovecs := growSlice(w.iovecs, len(buffers))
 	msgvec := growSlice(w.msgvec, len(buffers))
 	defer func() {
