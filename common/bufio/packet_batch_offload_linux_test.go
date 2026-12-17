@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
@@ -32,26 +33,28 @@ func TestSegmentedUDP(t *testing.T) {
 		t.Skip("UDP segmentation is unavailable")
 	}
 	require.NoError(t, err)
-	payloads := [][]byte{[]byte("start"), bytes.Repeat([]byte{1}, mtu), bytes.Repeat([]byte{2}, mtu), []byte("last")}
-	_, err = sender.Write(payloads[0])
+	options := N.ReadWaitOptions{MTU: mtu, BatchSize: 2, FrontHeadroom: 16, RearHeadroom: 32}
+	reader := bufio.NewPacketBatchReadWaiter(bufio.NewPacketConn(receiver))
+	reader.InitializeReadWaiter(options)
+	payloads := [][]byte{bytes.Repeat([]byte{1}, mtu), bytes.Repeat([]byte{2}, mtu), []byte("last")}
+	_, err = sender.Write(bytes.Join(payloads, nil))
 	require.NoError(t, err)
 	require.NoError(t, receiver.SetReadDeadline(time.Now().Add(3*time.Second)))
 	source := M.SocksaddrFromNet(sender.LocalAddr()).Unwrap()
-	received := 0
-	err = bufio.ReadPacketBatches(bufio.NewPacketConn(receiver), mtu, func(packets []N.PacketBuffer) {
-		for _, packet := range packets {
-			require.Equal(t, source, packet.Destination)
-			require.Equal(t, payloads[received], packet.Buffer.Bytes())
-			received++
-			switch received {
-			case 1:
-				_, err := sender.Write(bytes.Join(payloads[1:], nil))
-				require.NoError(t, err)
-			case len(payloads):
-				require.NoError(t, receiver.Close())
-			}
+	var received []*buf.Buffer
+	for len(received) < len(payloads) {
+		buffers, destinations, err := reader.WaitReadPackets()
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(buffers), options.BatchSize)
+		for _, destination := range destinations {
+			require.Equal(t, source, destination)
 		}
-	})
-	require.ErrorIs(t, err, net.ErrClosed)
-	require.Equal(t, len(payloads), received)
+		received = append(received, buffers...)
+	}
+	defer buf.ReleaseMulti(received)
+	require.Equal(t, payloads, buf.ToSliceMulti(received))
+	for _, buffer := range received {
+		buffer.ExtendHeader(options.FrontHeadroom)
+		buffer.Extend(options.RearHeadroom)
+	}
 }

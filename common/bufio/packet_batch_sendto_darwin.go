@@ -50,17 +50,9 @@ func (w *syscallPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, desti
 }
 
 func (w *syscallPacketBatchWriter) writePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr, send func(int, []byte, *unix.RawSockaddrAny, uint32) syscall.Errno) error {
-	defer buf.ReleaseMulti(buffers)
-	return w.sendPacketBatch(buffers, destinations, netip.AddrPort{}, send)
-}
-
-func (w *syscallPacketBatchWriter) SendPacketBatch(buffers []*buf.Buffer, destination M.Socksaddr) error {
-	return w.sendPacketBatch(buffers, nil, destination.AddrPort(), sendto)
-}
-
-func (w *syscallPacketBatchWriter) sendPacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr, destination netip.AddrPort, send func(int, []byte, *unix.RawSockaddrAny, uint32) syscall.Errno) error {
 	w.access.Lock()
 	defer w.access.Unlock()
+	defer buf.ReleaseMulti(buffers)
 	if !w.localAddr.IsValid() {
 		err := control.Raw(w.rawConn, func(fd uintptr) error {
 			name, err := unix.Getsockname(int(fd))
@@ -82,11 +74,8 @@ func (w *syscallPacketBatchWriter) sendPacketBatch(buffers []*buf.Buffer, destin
 		w.send = nil
 		w.pending = nil
 	}()
-	for index := range buffers {
-		if destinations != nil {
-			destination = destinations[index].AddrPort()
-		}
-		nameLens[index] = M.AddrPortToRawSockaddrAny(&names[index], destination, w.localAddr.Addr().Is6())
+	for index, destination := range destinations {
+		nameLens[index] = M.AddrPortToRawSockaddrAny(&names[index], destination.AddrPort(), w.localAddr.Addr().Is6())
 	}
 	w.names, w.nameLens = names, nameLens
 	w.send = send

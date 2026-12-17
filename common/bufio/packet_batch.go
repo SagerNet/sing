@@ -7,63 +7,54 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-func ReadPacketBatches(reader N.PacketReader, mtu int, handle func([]N.PacketBuffer)) error {
-	type batchReader interface {
-		ReadPacketBatches(mtu int, handle func([]N.PacketBuffer)) error
+func NewPacketBatchReadWaiter(reader N.PacketReader) N.PacketBatchReadWaiter {
+	if waiter, created := createGROPacketBatchReadWaiter(reader); created {
+		return waiter
 	}
-	if source, ok := reader.(batchReader); ok {
-		return source.ReadPacketBatches(mtu, handle)
-	}
-	options := N.ReadWaitOptions{MTU: mtu, ReadOverhead: N.CalculateReaderOverhead(reader), BatchSize: DefaultPacketReadBatchSize}
-	var read func([]N.PacketBuffer) ([]*buf.Buffer, error)
 	if waiter, created := CreatePacketBatchReadWaiter(reader); created {
-		if source, ok := waiter.(batchReader); ok {
-			return source.ReadPacketBatches(mtu, handle)
-		}
-		waiter.InitializeReadWaiter(options)
-		read = func(packets []N.PacketBuffer) ([]*buf.Buffer, error) {
-			buffers, sources, err := waiter.WaitReadPackets()
-			for i, buffer := range buffers {
-				packets[i] = N.PacketBuffer{Buffer: buffer, Destination: sources[i].Unwrap()}
-			}
-			return buffers, err
-		}
-	} else if waiter, created := CreateConnectedPacketBatchReadWaiter(reader); created {
-		if source, ok := waiter.(batchReader); ok {
-			return source.ReadPacketBatches(mtu, handle)
-		}
-		waiter.InitializeReadWaiter(options)
-		read = func(packets []N.PacketBuffer) ([]*buf.Buffer, error) {
-			buffers, source, err := waiter.WaitReadConnectedPackets()
-			for i, buffer := range buffers {
-				packets[i] = N.PacketBuffer{Buffer: buffer, Destination: source.Unwrap()}
-			}
-			return buffers, err
-		}
-	} else {
-		buffer := options.NewPacketBuffer()
-		defer buffer.Release()
-		var packet [1]N.PacketBuffer
-		for {
-			buffer.Reset()
-			source, err := reader.ReadPacket(buffer)
-			if err != nil {
-				return err
-			}
-			packet[0] = N.PacketBuffer{Buffer: buffer, Destination: source.Unwrap()}
-			handle(packet[:])
-		}
+		return waiter
 	}
-	packets := make([]N.PacketBuffer, options.BatchSize)
-	for {
-		buffers, err := read(packets)
-		if err != nil {
-			return err
-		}
-		handle(packets[:len(buffers)])
-		clear(packets[:len(buffers)])
-		buf.ReleaseMulti(buffers)
+	if waiter, created := CreateConnectedPacketBatchReadWaiter(reader); created {
+		return &connectedPacketBatchReadWaiter{waiter}
 	}
+	return &fallbackPacketBatchReadWaiter{reader: reader}
+}
+
+type connectedPacketBatchReadWaiter struct {
+	N.ConnectedPacketBatchReadWaiter
+}
+
+func (w *connectedPacketBatchReadWaiter) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	buffers, destination, err := w.WaitReadConnectedPackets()
+	if err != nil {
+		return nil, nil, err
+	}
+	destinations := make([]M.Socksaddr, len(buffers))
+	for i := range destinations {
+		destinations[i] = destination
+	}
+	return buffers, destinations, nil
+}
+
+type fallbackPacketBatchReadWaiter struct {
+	reader  N.PacketReader
+	options N.ReadWaitOptions
+}
+
+func (w *fallbackPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) bool {
+	w.options = options
+	return false
+}
+
+func (w *fallbackPacketBatchReadWaiter) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	buffer := w.options.NewPacketBuffer()
+	destination, err := w.reader.ReadPacket(buffer)
+	if err != nil {
+		buffer.Release()
+		return nil, nil, err
+	}
+	w.options.PostReturn(buffer)
+	return []*buf.Buffer{buffer}, []M.Socksaddr{destination}, nil
 }
 
 func CreatePacketBatchWriter(writer N.PacketWriter) (N.PacketBatchWriter, bool) {
@@ -113,8 +104,11 @@ func NewPacketBatchWriter(writer N.PacketWriter) N.PacketBatchWriter {
 	if batchWriter, created := CreatePacketBatchWriter(writer); created {
 		return batchWriter
 	}
+	if batchWriter, created := CreateConnectedPacketBatchWriter(writer); created {
+		return &connectedPacketBatchWriter{batchWriter}
+	}
 	if conn, ok := N.CastPacketWriter[*ExtendedUDPConn](writer); ok && conn.RemoteAddr() != nil {
-		return &connectedPacketBatchWriter{NewConnectedPacketBatchWriter(NewUnbindPacketConn(conn.UDPConn))}
+		writer = NewUnbindPacketConn(conn.UDPConn)
 	}
 	return &fallbackPacketBatchWriter{writer}
 }
@@ -127,31 +121,6 @@ func (w *connectedPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, _ [
 	return w.WriteConnectedPacketBatch(buffers)
 }
 
-func (w *connectedPacketBatchWriter) SendPacketBatch(packets []*buf.Buffer, _ M.Socksaddr) error {
-	return w.WriteConnectedPacketBatch(common.Map(packets, func(packet *buf.Buffer) *buf.Buffer {
-		return buf.As(packet.Bytes())
-	}))
-}
-
-func SendPacketBatch(writer N.PacketBatchWriter, packets []*buf.Buffer, destination M.Socksaddr) error {
-	if sender, ok := writer.(interface {
-		SendPacketBatch([]*buf.Buffer, M.Socksaddr) error
-	}); ok {
-		return sender.SendPacketBatch(packets, destination)
-	}
-	options := N.ReadWaitOptions{FrontHeadroom: N.CalculateFrontHeadroom(writer), RearHeadroom: N.CalculateRearHeadroom(writer)}
-	buffers := make([]*buf.Buffer, len(packets))
-	destinations := make([]M.Socksaddr, len(packets))
-	for i, packet := range packets {
-		buffer := options.NewBufferSize(packet.Len())
-		buffer.Write(packet.Bytes())
-		options.PostReturn(buffer)
-		buffers[i] = buffer
-		destinations[i] = destination
-	}
-	return writer.WritePacketBatch(buffers, destinations)
-}
-
 func NewConnectedPacketBatchWriter(writer N.PacketWriter) N.ConnectedPacketBatchWriter {
 	if batchWriter, created := CreateConnectedPacketBatchWriter(writer); created {
 		return batchWriter
@@ -161,16 +130,6 @@ func NewConnectedPacketBatchWriter(writer N.PacketWriter) N.ConnectedPacketBatch
 
 type fallbackPacketBatchWriter struct {
 	writer N.PacketWriter
-}
-
-func (w *fallbackPacketBatchWriter) SendPacketBatch(packets []*buf.Buffer, destination M.Socksaddr) error {
-	for _, packet := range packets {
-		_, err := WritePacketBuffer(w.writer, buf.As(packet.Bytes()), destination)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (w *fallbackPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {

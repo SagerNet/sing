@@ -2,11 +2,12 @@ package bufio
 
 import (
 	"encoding/binary"
-	"math"
 	"syscall"
 	"unsafe"
 
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
 	"golang.org/x/sys/unix"
@@ -90,26 +91,83 @@ func (o *syscallPacketBatchOffload) send(descriptor int, messages []mmsghdr, fla
 	return sent, 0
 }
 
-func (w *syscallPacketBatchReadWaiter) enableGRO(options *N.ReadWaitOptions) {
-	err := control.Raw(w.rawConn, func(fd uintptr) error {
+type groPacketBatchReadWaiter struct {
+	reader  syscallPacketBatchReadWaiter
+	options N.ReadWaitOptions
+	index   int
+}
+
+func createGROPacketBatchReadWaiter(reader N.PacketReader) (N.PacketBatchReadWaiter, bool) {
+	conn, ok := N.CastPacketReader[*ExtendedUDPConn](reader)
+	if !ok {
+		return nil, false
+	}
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return nil, false
+	}
+	err = control.Raw(rawConn, func(fd uintptr) error {
 		return unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
 	})
 	if err != nil {
-		return
+		return nil, false
 	}
-	options.MTU = math.MaxUint16
-	options.BatchSize = DefaultBatchSize
-	w.controls = make([][]byte, options.BatchSize)
-	for index := range w.controls {
-		w.controls[index] = make([]byte, 128)
-	}
+	return &groPacketBatchReadWaiter{reader: syscallPacketBatchReadWaiter{rawConn: rawConn}}, true
 }
 
-func (w *syscallPacketBatchReadWaiter) groSegmentSize(index int) int {
-	if w.controls == nil {
-		return 0
+func (w *groPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) bool {
+	if options.BatchSize <= 0 {
+		options.BatchSize = DefaultPacketReadBatchSize
 	}
-	data := w.controls[index]
+	w.index = 0
+	w.options = options
+	options.BatchSize = min(options.BatchSize, DefaultBatchSize)
+	w.reader.controls = make([][]byte, options.BatchSize)
+	for i := range w.reader.controls {
+		w.reader.controls[i] = make([]byte, 128)
+	}
+	return w.reader.InitializeReadWaiter(options)
+}
+
+func (w *groPacketBatchReadWaiter) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	r := &w.reader
+	if w.index == r.readN {
+		w.index = 0
+		if err := r.read(); err != nil {
+			return nil, nil, err
+		}
+	}
+	buffers := make([]*buf.Buffer, 0, r.readN-w.index)
+	destinations := make([]M.Socksaddr, 0, cap(buffers))
+	for w.index < r.readN && len(buffers) < w.options.BatchSize {
+		packet := r.buffers[w.index]
+		destination := r.destinations[w.index]
+		segmentSize := groSegmentSize(r.controls[w.index])
+		if segmentSize == 0 {
+			buffers = append(buffers, packet)
+			destinations = append(destinations, destination)
+		} else {
+			for !packet.IsEmpty() {
+				if len(buffers) == w.options.BatchSize {
+					return buffers, destinations, nil
+				}
+				size := min(segmentSize, packet.Len())
+				segment := w.options.NewBufferSize(size)
+				copy(segment.Extend(size), packet.To(size))
+				w.options.PostReturn(segment)
+				buffers = append(buffers, segment)
+				destinations = append(destinations, destination)
+				packet.Advance(size)
+			}
+			packet.Release()
+		}
+		r.buffers[w.index] = nil
+		w.index++
+	}
+	return buffers, destinations, nil
+}
+
+func groSegmentSize(data []byte) int {
 	for len(data) >= unix.CmsgLen(0) {
 		header, value, rest, err := unix.ParseOneSocketControlMessage(data)
 		if err != nil {

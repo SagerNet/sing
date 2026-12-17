@@ -1,12 +1,9 @@
-//go:build darwin || netbsd
+//go:build !linux
 
 package bufio
 
 import N "github.com/sagernet/sing/common/network"
 
-func (w *syscallPacketBatchReadWaiter) enableGRO(options *N.ReadWaitOptions) {
-}
-
-func (w *syscallPacketBatchReadWaiter) groSegmentSize(index int) int {
-	return 0
+func createGROPacketBatchReadWaiter(reader N.PacketReader) (N.PacketBatchReadWaiter, bool) {
+	return nil, false
 }
