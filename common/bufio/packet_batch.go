@@ -7,6 +7,65 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+func ReadPacketBatches(reader N.PacketReader, mtu int, handle func([]N.PacketBuffer)) error {
+	type batchReader interface {
+		ReadPacketBatches(mtu int, handle func([]N.PacketBuffer)) error
+	}
+	if source, ok := reader.(batchReader); ok {
+		return source.ReadPacketBatches(mtu, handle)
+	}
+	options := N.ReadWaitOptions{MTU: mtu, ReadOverhead: N.CalculateReaderOverhead(reader), BatchSize: DefaultPacketReadBatchSize}
+	var read func([]N.PacketBuffer) ([]*buf.Buffer, error)
+	if waiter, created := CreatePacketBatchReadWaiter(reader); created {
+		if source, ok := waiter.(batchReader); ok {
+			return source.ReadPacketBatches(mtu, handle)
+		}
+		waiter.InitializeReadWaiter(options)
+		read = func(packets []N.PacketBuffer) ([]*buf.Buffer, error) {
+			buffers, sources, err := waiter.WaitReadPackets()
+			for i, buffer := range buffers {
+				packets[i] = N.PacketBuffer{Buffer: buffer, Destination: sources[i].Unwrap()}
+			}
+			return buffers, err
+		}
+	} else if waiter, created := CreateConnectedPacketBatchReadWaiter(reader); created {
+		if source, ok := waiter.(batchReader); ok {
+			return source.ReadPacketBatches(mtu, handle)
+		}
+		waiter.InitializeReadWaiter(options)
+		read = func(packets []N.PacketBuffer) ([]*buf.Buffer, error) {
+			buffers, source, err := waiter.WaitReadConnectedPackets()
+			for i, buffer := range buffers {
+				packets[i] = N.PacketBuffer{Buffer: buffer, Destination: source.Unwrap()}
+			}
+			return buffers, err
+		}
+	} else {
+		buffer := options.NewPacketBuffer()
+		defer buffer.Release()
+		var packet [1]N.PacketBuffer
+		for {
+			buffer.Reset()
+			source, err := reader.ReadPacket(buffer)
+			if err != nil {
+				return err
+			}
+			packet[0] = N.PacketBuffer{Buffer: buffer, Destination: source.Unwrap()}
+			handle(packet[:])
+		}
+	}
+	packets := make([]N.PacketBuffer, options.BatchSize)
+	for {
+		buffers, err := read(packets)
+		if err != nil {
+			return err
+		}
+		handle(packets[:len(buffers)])
+		clear(packets[:len(buffers)])
+		buf.ReleaseMulti(buffers)
+	}
+}
+
 func CreatePacketBatchWriter(writer N.PacketWriter) (N.PacketBatchWriter, bool) {
 	if batchCreator, isBatchCreator := writer.(N.PacketBatchWriteCreator); isBatchCreator {
 		return batchCreator.CreatePacketBatchWriter()
@@ -54,7 +113,43 @@ func NewPacketBatchWriter(writer N.PacketWriter) N.PacketBatchWriter {
 	if batchWriter, created := CreatePacketBatchWriter(writer); created {
 		return batchWriter
 	}
+	if conn, ok := N.CastPacketWriter[*ExtendedUDPConn](writer); ok && conn.RemoteAddr() != nil {
+		return &connectedPacketBatchWriter{NewConnectedPacketBatchWriter(NewUnbindPacketConn(conn.UDPConn))}
+	}
 	return &fallbackPacketBatchWriter{writer}
+}
+
+type connectedPacketBatchWriter struct {
+	N.ConnectedPacketBatchWriter
+}
+
+func (w *connectedPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, _ []M.Socksaddr) error {
+	return w.WriteConnectedPacketBatch(buffers)
+}
+
+func (w *connectedPacketBatchWriter) SendPacketBatch(packets []*buf.Buffer, _ M.Socksaddr) error {
+	return w.WriteConnectedPacketBatch(common.Map(packets, func(packet *buf.Buffer) *buf.Buffer {
+		return buf.As(packet.Bytes())
+	}))
+}
+
+func SendPacketBatch(writer N.PacketBatchWriter, packets []*buf.Buffer, destination M.Socksaddr) error {
+	if sender, ok := writer.(interface {
+		SendPacketBatch([]*buf.Buffer, M.Socksaddr) error
+	}); ok {
+		return sender.SendPacketBatch(packets, destination)
+	}
+	options := N.ReadWaitOptions{FrontHeadroom: N.CalculateFrontHeadroom(writer), RearHeadroom: N.CalculateRearHeadroom(writer)}
+	buffers := make([]*buf.Buffer, len(packets))
+	destinations := make([]M.Socksaddr, len(packets))
+	for i, packet := range packets {
+		buffer := options.NewBufferSize(packet.Len())
+		buffer.Write(packet.Bytes())
+		options.PostReturn(buffer)
+		buffers[i] = buffer
+		destinations[i] = destination
+	}
+	return writer.WritePacketBatch(buffers, destinations)
 }
 
 func NewConnectedPacketBatchWriter(writer N.PacketWriter) N.ConnectedPacketBatchWriter {
@@ -66,6 +161,16 @@ func NewConnectedPacketBatchWriter(writer N.PacketWriter) N.ConnectedPacketBatch
 
 type fallbackPacketBatchWriter struct {
 	writer N.PacketWriter
+}
+
+func (w *fallbackPacketBatchWriter) SendPacketBatch(packets []*buf.Buffer, destination M.Socksaddr) error {
+	for _, packet := range packets {
+		_, err := WritePacketBuffer(w.writer, buf.As(packet.Bytes()), destination)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *fallbackPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {

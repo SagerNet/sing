@@ -3,8 +3,6 @@
 package bufio
 
 import (
-	"net"
-
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -23,12 +21,4 @@ func createSyscallConnectedPacketBatchReadWaiter(reader any, destination M.Socks
 
 func createSyscallConnectedPacketBatchWriter(writer any) (N.ConnectedPacketBatchWriter, bool) {
 	return nil, false
-}
-
-func newSyscallUDPSender(conn *net.UDPConn) udpSender {
-	return nil
-}
-
-func newSyscallUDPReceiver(conn *net.UDPConn, options N.ReadWaitOptions) udpReceiver {
-	return nil
 }

@@ -4,7 +4,6 @@ package bufio
 
 import (
 	"io"
-	"net"
 	"slices"
 	"syscall"
 	"unsafe"
@@ -89,22 +88,10 @@ func peekPacket(fd int, buffer *[1]byte) syscall.Errno {
 	}
 }
 
-func newSyscallUDPReceiver(conn *net.UDPConn, options N.ReadWaitOptions) udpReceiver {
-	rawConn, err := conn.SyscallConn()
-	if err != nil {
-		return nil
-	}
-	reader := &syscallPacketBatchReadWaiter{rawConn: rawConn}
-	if remote := conn.RemoteAddr(); remote != nil {
-		reader.connected = true
-		reader.destination = M.SocksaddrFromNet(remote).Unwrap()
-	}
-	reader.enableGRO(&options)
-	reader.InitializeReadWaiter(options)
-	return reader.receive
-}
-
-func (w *syscallPacketBatchReadWaiter) receive(handle func([]N.PacketBuffer)) error {
+func (w *syscallPacketBatchReadWaiter) ReadPacketBatches(mtu int, handle func([]N.PacketBuffer)) error {
+	options := N.ReadWaitOptions{MTU: mtu, BatchSize: DefaultPacketReadBatchSize}
+	w.enableGRO(&options)
+	w.InitializeReadWaiter(options)
 	defer w.releaseBuffers()
 	packets := make([]N.PacketBuffer, 0, DefaultPacketReadBatchSize)
 	flush := func() {

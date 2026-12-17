@@ -54,8 +54,8 @@ func (w *syscallPacketBatchWriter) writePacketBatch(buffers []*buf.Buffer, desti
 	return w.sendPacketBatch(buffers, destinations, netip.AddrPort{}, send)
 }
 
-func (w *syscallPacketBatchWriter) sendTo(buffers []*buf.Buffer, destination netip.AddrPort) error {
-	return w.sendPacketBatch(buffers, nil, destination, sendto)
+func (w *syscallPacketBatchWriter) SendPacketBatch(buffers []*buf.Buffer, destination M.Socksaddr) error {
+	return w.sendPacketBatch(buffers, nil, destination.AddrPort(), sendto)
 }
 
 func (w *syscallPacketBatchWriter) sendPacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr, destination netip.AddrPort, send func(int, []byte, *unix.RawSockaddrAny, uint32) syscall.Errno) error {

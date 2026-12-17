@@ -171,8 +171,6 @@ var (
 	_ N.ConnectedPacketBatchWriter = (*syscallPacketBatchWriter)(nil)
 )
 
-type syscallConnectedPacketBatchWriter = syscallPacketBatchWriter
-
 type syscallPacketBatchWriter struct {
 	offload        syscallPacketBatchOffload
 	upstream       any
@@ -219,8 +217,8 @@ func (w *syscallPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, desti
 	return w.sendPacketBatch(buffers, destinations, netip.AddrPort{})
 }
 
-func (w *syscallPacketBatchWriter) sendTo(buffers []*buf.Buffer, destination netip.AddrPort) error {
-	return w.sendPacketBatch(buffers, nil, destination)
+func (w *syscallPacketBatchWriter) SendPacketBatch(buffers []*buf.Buffer, destination M.Socksaddr) error {
+	return w.sendPacketBatch(buffers, nil, destination.AddrPort())
 }
 
 func (w *syscallPacketBatchWriter) sendPacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr, destination netip.AddrPort) error {
@@ -278,13 +276,9 @@ func (w *syscallPacketBatchWriter) sendPacketBatch(buffers []*buf.Buffer, destin
 }
 
 func (w *syscallPacketBatchWriter) WriteConnectedPacketBatch(buffers []*buf.Buffer) error {
-	defer buf.ReleaseMulti(buffers)
-	return w.sendConnectedPacketBatch(buffers)
-}
-
-func (w *syscallPacketBatchWriter) sendConnectedPacketBatch(buffers []*buf.Buffer) error {
 	w.access.Lock()
 	defer w.access.Unlock()
+	defer buf.ReleaseMulti(buffers)
 	iovecs := growSlice(w.iovecs, len(buffers))
 	msgvec := growSlice(w.msgvec, len(buffers))
 	defer func() {
