@@ -137,7 +137,6 @@ func (w *fallbackPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, dest
 	for index, buffer := range buffers {
 		err := w.writer.WritePacket(buffer, destinations[index])
 		if err != nil {
-			buffer.Leak()
 			if N.IsPacketTooBig(err) {
 				messageTooLongErr = err
 				continue
@@ -158,7 +157,6 @@ func (w *fallbackConnectedPacketBatchWriter) WriteConnectedPacketBatch(buffers [
 	for index, buffer := range buffers {
 		err := w.writer.WritePacket(buffer, M.Socksaddr{})
 		if err != nil {
-			buffer.Leak()
 			if N.IsPacketTooBig(err) {
 				messageTooLongErr = err
 				continue
