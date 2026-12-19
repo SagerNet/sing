@@ -42,20 +42,6 @@ type boundConnectedPacketBatchWriter struct {
 }
 
 func (w *boundConnectedPacketBatchWriter) WriteConnectedPacketBatch(buffers []*buf.Buffer) error {
-	count := 0
-	for _, buffer := range buffers {
-		if buffer.IsEmpty() {
-			buffer.Release()
-			continue
-		}
-		buffers[count] = buffer
-		count++
-	}
-	clear(buffers[count:])
-	if count == 0 {
-		return nil
-	}
-	buffers = buffers[:count]
 	w.access.Lock()
 	defer w.access.Unlock()
 	if cap(w.destinations) < len(buffers) {
