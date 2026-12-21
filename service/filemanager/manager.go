@@ -2,6 +2,7 @@ package filemanager
 
 import (
 	"context"
+	"crypto/rand"
 	"io"
 	"os"
 	"sort"
@@ -136,6 +137,28 @@ func WriteFile(ctx context.Context, name string, data []byte, perm os.FileMode) 
 	_, err = file.Write(data)
 	if err1 := file.Close(); err1 != nil && err == nil {
 		err = err1
+	}
+	return err
+}
+
+func WriteFileAtomic(ctx context.Context, name string, data []byte, perm os.FileMode) error {
+	temporary := name + ".tmp-" + rand.Text()
+	file, err := OpenFile(ctx, temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err1 := file.Close(); err1 != nil && err == nil {
+		err = err1
+	}
+	if err == nil {
+		err = Rename(ctx, temporary, name)
+	}
+	if err != nil {
+		Remove(ctx, temporary)
 	}
 	return err
 }
