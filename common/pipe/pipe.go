@@ -88,6 +88,11 @@ type pipeAddr struct{}
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
+type pipeState struct {
+	mu        sync.Mutex
+	callbacks []func()
+}
+
 type pipe struct {
 	wrMu sync.Mutex // Serialize Write operations
 
@@ -101,9 +106,10 @@ type pipe struct {
 	wrTx chan<- []byte
 	wrRx <-chan int
 
-	once       sync.Once // Protects closing localDone
-	localDone  chan struct{}
-	remoteDone <-chan struct{}
+	state  *pipeState
+	rdDone chan struct{}
+	wrDone chan struct{}
+	closed bool
 
 	readDeadline  Deadline
 	writeDeadline Deadline
@@ -121,20 +127,21 @@ func Pipe() (net.Conn, net.Conn) {
 	cb2 := make(chan []byte)
 	cn1 := make(chan int)
 	cn2 := make(chan int)
+	state := new(pipeState)
 	done1 := make(chan struct{})
 	done2 := make(chan struct{})
 
 	p1 := &pipe{
 		rdRx: cb1, rdTx: cn1,
 		wrTx: cb2, wrRx: cn2,
-		localDone: done1, remoteDone: done2,
+		state: state, rdDone: done1, wrDone: done2,
 		readDeadline:  MakeDeadline(),
 		writeDeadline: MakeDeadline(),
 	}
 	p2 := &pipe{
 		rdRx: cb2, rdTx: cn2,
 		wrTx: cb1, wrRx: cn1,
-		localDone: done2, remoteDone: done1,
+		state: state, rdDone: done2, wrDone: done1,
 		readDeadline:  MakeDeadline(),
 		writeDeadline: MakeDeadline(),
 	}
@@ -145,35 +152,39 @@ func (*pipe) LocalAddr() net.Addr  { return pipeAddr{} }
 func (*pipe) RemoteAddr() net.Addr { return pipeAddr{} }
 
 func (p *pipe) Read(b []byte) (int, error) {
-	n, err := p.read(b)
-	if err != nil && err != io.EOF && err != io.ErrClosedPipe {
-		err = &net.OpError{Op: "read", Net: "pipe", Err: err}
+	data, err := p.receive()
+	if err != nil {
+		return 0, err
 	}
-	return n, err
+	n := copy(b, data)
+	p.rdTx <- n
+	return n, nil
 }
 
-func (p *pipe) read(b []byte) (n int, err error) {
-	switch {
-	case isClosedChan(p.localDone):
-		return 0, io.ErrClosedPipe
-	case isClosedChan(p.remoteDone):
-		return 0, io.EOF
-	case isClosedChan(p.readDeadline.Wait()):
-		return 0, os.ErrDeadlineExceeded
+func (p *pipe) receive() ([]byte, error) {
+	if isClosedChan(p.rdDone) {
+		return nil, p.readError()
 	}
+	deadline := p.readDeadline.Wait()
+	if !isClosedChan(deadline) {
+		select {
+		case data := <-p.rdRx:
+			return data, nil
+		case <-p.rdDone:
+			return nil, p.readError()
+		case <-deadline:
+		}
+	}
+	return nil, &net.OpError{Op: "read", Net: "pipe", Err: os.ErrDeadlineExceeded}
+}
 
-	select {
-	case bw := <-p.rdRx:
-		nr := copy(b, bw)
-		p.rdTx <- nr
-		return nr, nil
-	case <-p.localDone:
-		return 0, io.ErrClosedPipe
-	case <-p.remoteDone:
-		return 0, io.EOF
-	case <-p.readDeadline.Wait():
-		return 0, os.ErrDeadlineExceeded
+func (p *pipe) readError() error {
+	p.state.mu.Lock()
+	defer p.state.mu.Unlock()
+	if p.closed {
+		return io.ErrClosedPipe
 	}
+	return io.EOF
 }
 
 func (p *pipe) Write(b []byte) (int, error) {
@@ -186,9 +197,7 @@ func (p *pipe) Write(b []byte) (int, error) {
 
 func (p *pipe) write(b []byte) (n int, err error) {
 	switch {
-	case isClosedChan(p.localDone):
-		return 0, io.ErrClosedPipe
-	case isClosedChan(p.remoteDone):
+	case isClosedChan(p.wrDone):
 		return 0, io.ErrClosedPipe
 	case isClosedChan(p.writeDeadline.Wait()):
 		return 0, os.ErrDeadlineExceeded
@@ -202,9 +211,7 @@ func (p *pipe) write(b []byte) (n int, err error) {
 			nw := <-p.wrRx
 			b = b[nw:]
 			n += nw
-		case <-p.localDone:
-			return n, io.ErrClosedPipe
-		case <-p.remoteDone:
+		case <-p.wrDone:
 			return n, io.ErrClosedPipe
 		case <-p.writeDeadline.Wait():
 			return n, os.ErrDeadlineExceeded
@@ -214,7 +221,7 @@ func (p *pipe) write(b []byte) (n int, err error) {
 }
 
 func (p *pipe) SetDeadline(t time.Time) error {
-	if isClosedChan(p.localDone) || isClosedChan(p.remoteDone) {
+	if isClosedChan(p.rdDone) && isClosedChan(p.wrDone) {
 		return io.ErrClosedPipe
 	}
 	p.readDeadline.Set(t)
@@ -223,7 +230,7 @@ func (p *pipe) SetDeadline(t time.Time) error {
 }
 
 func (p *pipe) SetReadDeadline(t time.Time) error {
-	if isClosedChan(p.localDone) || isClosedChan(p.remoteDone) {
+	if isClosedChan(p.rdDone) {
 		return io.ErrClosedPipe
 	}
 	p.readDeadline.Set(t)
@@ -231,14 +238,52 @@ func (p *pipe) SetReadDeadline(t time.Time) error {
 }
 
 func (p *pipe) SetWriteDeadline(t time.Time) error {
-	if isClosedChan(p.localDone) || isClosedChan(p.remoteDone) {
+	if isClosedChan(p.wrDone) {
 		return io.ErrClosedPipe
 	}
 	p.writeDeadline.Set(t)
 	return nil
 }
 
+func (p *pipe) NotifyClose(callback func()) {
+	p.state.mu.Lock()
+	if isClosedChan(p.rdDone) && isClosedChan(p.wrDone) {
+		p.state.mu.Unlock()
+		callback()
+		return
+	}
+	p.state.callbacks = append(p.state.callbacks, callback)
+	p.state.mu.Unlock()
+}
+
+func (p *pipe) CloseWrite() error {
+	return p.shutdown(false)
+}
+
 func (p *pipe) Close() error {
-	p.once.Do(func() { close(p.localDone) })
+	return p.shutdown(true)
+}
+
+func (p *pipe) shutdown(full bool) error {
+	p.state.mu.Lock()
+	if full {
+		p.closed = true
+		if !isClosedChan(p.rdDone) {
+			close(p.rdDone)
+		}
+	}
+	if !isClosedChan(p.wrDone) {
+		close(p.wrDone)
+	}
+	if !isClosedChan(p.rdDone) {
+		p.state.mu.Unlock()
+		return nil
+	}
+	callbacks := p.state.callbacks
+	p.state.callbacks = nil
+	p.state.mu.Unlock()
+	for _, callback := range callbacks {
+		callback()
+	}
 	return nil
 }

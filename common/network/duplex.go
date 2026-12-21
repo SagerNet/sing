@@ -19,10 +19,14 @@ func CloseRead(reader io.Reader) error {
 	return nil
 }
 
-func CloseWrite(writer io.Writer) error {
+func UnwrapWriteCloser(writer io.Writer) (WriteCloser, bool) {
 	writer, _ = UnwrapCountWriter(writer, nil)
 	writeCloser, isWriteCloser := UnwrapWriter(writer).(WriteCloser)
-	if isWriteCloser {
+	return writeCloser, isWriteCloser
+}
+
+func CloseWrite(writer io.Writer) error {
+	if writeCloser, isWriteCloser := UnwrapWriteCloser(writer); isWriteCloser {
 		return writeCloser.CloseWrite()
 	}
 	return nil
