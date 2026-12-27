@@ -13,6 +13,7 @@ import (
 var _ InterfaceFinder = (*DefaultInterfaceFinder)(nil)
 
 type DefaultInterfaceFinder struct {
+	listInterfaces func() ([]Interface, error)
 	access         sync.RWMutex
 	interfaces     []Interface
 	callbackAccess sync.Mutex
@@ -23,22 +24,39 @@ func NewDefaultInterfaceFinder() *DefaultInterfaceFinder {
 	return &DefaultInterfaceFinder{}
 }
 
+func NewInterfaceFinder(listInterfaces func() ([]Interface, error)) *DefaultInterfaceFinder {
+	return &DefaultInterfaceFinder{listInterfaces: listInterfaces}
+}
+
+func (f *DefaultInterfaceFinder) load() ([]Interface, error) {
+	if f.listInterfaces != nil {
+		return f.listInterfaces()
+	}
+	return Interfaces()
+}
+
 func (f *DefaultInterfaceFinder) Update() error {
-	netIfs, err := net.Interfaces()
+	interfaces, err := f.load()
 	if err != nil {
 		return err
 	}
-	interfaces := make([]Interface, 0, len(netIfs))
-	for _, netIf := range netIfs {
-		var iif Interface
-		iif, err = InterfaceFromNet(netIf)
-		if err != nil {
-			return err
-		}
-		interfaces = append(interfaces, iif)
-	}
 	f.UpdateInterfaces(interfaces)
 	return nil
+}
+
+func Interfaces() ([]Interface, error) {
+	netIfs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	interfaces := make([]Interface, len(netIfs))
+	for i, netIf := range netIfs {
+		interfaces[i], err = InterfaceFromNet(netIf)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return interfaces, nil
 }
 
 func (f *DefaultInterfaceFinder) UpdateInterfaces(interfaces []Interface) {
@@ -72,43 +90,30 @@ func (f *DefaultInterfaceFinder) UnregisterInterfaceUpdateCallback(element *list
 }
 
 func (f *DefaultInterfaceFinder) ByName(name string) (*Interface, error) {
-	f.access.RLock()
-	for _, netInterface := range f.interfaces {
-		if netInterface.Name == name {
-			f.access.RUnlock()
-			return &netInterface, nil
-		}
-	}
-	f.access.RUnlock()
-	_, err := net.InterfaceByName(name)
-	if err == nil {
-		err = f.Update()
-		if err != nil {
-			return nil, err
-		}
-		return f.ByName(name)
-	}
-	return nil, &net.OpError{Op: "route", Net: "ip+net", Source: nil, Addr: &net.IPAddr{IP: nil}, Err: E.New("no such network interface")}
+	return f.lookup(func(iif Interface) bool { return iif.Name == name })
 }
 
 func (f *DefaultInterfaceFinder) ByIndex(index int) (*Interface, error) {
-	f.access.RLock()
-	for _, netInterface := range f.interfaces {
-		if netInterface.Index == index {
-			f.access.RUnlock()
-			return &netInterface, nil
+	return f.lookup(func(iif Interface) bool { return iif.Index == index })
+}
+
+func (f *DefaultInterfaceFinder) lookup(match func(Interface) bool) (*Interface, error) {
+	for _, iif := range f.Interfaces() {
+		if match(iif) {
+			return &iif, nil
 		}
 	}
-	f.access.RUnlock()
-	_, err := net.InterfaceByIndex(index)
-	if err == nil {
-		err = f.Update()
-		if err != nil {
-			return nil, err
-		}
-		return f.ByIndex(index)
+	interfaces, err := f.load()
+	if err != nil {
+		return nil, err
 	}
-	return nil, &net.OpError{Op: "route", Net: "ip+net", Source: nil, Addr: &net.IPAddr{IP: nil}, Err: E.New("no such network interface")}
+	for _, iif := range interfaces {
+		if match(iif) {
+			f.UpdateInterfaces(interfaces)
+			return &iif, nil
+		}
+	}
+	return nil, &net.OpError{Op: "route", Net: "ip+net", Addr: &net.IPAddr{}, Err: E.New("no such network interface")}
 }
 
 func (f *DefaultInterfaceFinder) ByAddr(addr netip.Addr) (*Interface, error) {
