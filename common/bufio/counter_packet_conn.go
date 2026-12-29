@@ -142,6 +142,14 @@ func (w *counterConnectedPacketBatchWriter) WriteConnectedPacketBatch(buffers []
 	return nil
 }
 
+func (c *CounterPacketConn) CreateReadWaiter() (N.PacketReadWaiter, bool) {
+	readWaiter, isReadWaiter := CreatePacketReadWaiter(c.PacketConn)
+	if !isReadWaiter {
+		return nil, false
+	}
+	return &counterPacketReadWaiter{readWaiter, c.readCounter}, true
+}
+
 func (c *CounterPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
 	readWaiter, isReadWaiter := CreatePacketBatchReadWaiter(c.PacketConn)
 	if !isReadWaiter {
@@ -168,6 +176,28 @@ func (c *CounterPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc)
 
 func (c *CounterPacketConn) Upstream() any {
 	return c.PacketConn
+}
+
+type counterPacketReadWaiter struct {
+	readWaiter N.PacketReadWaiter
+	readCounts []N.CountFunc
+}
+
+func (w *counterPacketReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	return w.readWaiter.InitializeReadWaiter(options)
+}
+
+func (w *counterPacketReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
+	buffer, destination, err = w.readWaiter.WaitReadPacket()
+	if err != nil {
+		return
+	}
+	if buffer.Len() > 0 {
+		for _, counter := range w.readCounts {
+			counter(int64(buffer.Len()))
+		}
+	}
+	return
 }
 
 type counterPacketBatchReadWaiter struct {

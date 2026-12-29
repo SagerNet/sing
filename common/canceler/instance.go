@@ -5,43 +5,60 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type Instance struct {
-	ctx        context.Context
-	cancelFunc context.CancelCauseFunc
-	timer      *time.Timer
-	timeout    time.Duration
-	access     sync.Mutex
-	closed     bool
+	cancelFunc   context.CancelCauseFunc
+	onTimeout    func()
+	startTime    time.Time
+	lastActive   atomic.Int64
+	closed       atomic.Bool
+	access       sync.Mutex
+	timer        *time.Timer
+	stopCtxWatch func() bool
+	timeout      time.Duration
 }
 
 func New(ctx context.Context, cancelFunc context.CancelCauseFunc, timeout time.Duration) *Instance {
+	return newInstance(ctx, cancelFunc, timeout, nil)
+}
+
+func newInstance(ctx context.Context, cancelFunc context.CancelCauseFunc, timeout time.Duration, onTimeout func()) *Instance {
 	instance := &Instance{
-		ctx:        ctx,
 		cancelFunc: cancelFunc,
-		timer:      time.NewTimer(timeout),
+		onTimeout:  onTimeout,
+		startTime:  time.Now(),
 		timeout:    timeout,
 	}
-	go instance.wait()
+	if ctx.Err() != nil {
+		instance.closed.Store(true)
+		cancelFunc(context.Cause(ctx))
+		return instance
+	}
+	if timeout <= 0 {
+		instance.closed.Store(true)
+		cancelFunc(os.ErrDeadlineExceeded)
+		if onTimeout != nil {
+			onTimeout()
+		}
+		return instance
+	}
+	instance.access.Lock()
+	instance.timer = time.AfterFunc(timeout, instance.checkTimeout)
+	instance.stopCtxWatch = context.AfterFunc(ctx, func() {
+		instance.CloseWithError(context.Cause(ctx))
+	})
+	instance.access.Unlock()
 	return instance
 }
 
 func (i *Instance) Update() bool {
-	i.access.Lock()
-	defer i.access.Unlock()
-	return i.update()
-}
-
-func (i *Instance) update() bool {
-	if i.closed {
+	if i.closed.Load() {
 		return false
 	}
-	if !i.timer.Stop() {
-		return false
-	}
-	i.timer.Reset(i.timeout)
+	i.lastActive.Store(int64(time.Since(i.startTime)))
 	return true
 }
 
@@ -53,17 +70,36 @@ func (i *Instance) Timeout() time.Duration {
 
 func (i *Instance) SetTimeout(timeout time.Duration) bool {
 	i.access.Lock()
-	defer i.access.Unlock()
+	if i.closed.Load() {
+		i.access.Unlock()
+		return false
+	}
 	i.timeout = timeout
-	return i.update()
+	lastActive := time.Duration(i.lastActive.Load())
+	remaining := timeout - max(time.Since(i.startTime)-lastActive, 0)
+	if remaining > 0 {
+		i.timer.Reset(remaining)
+		i.access.Unlock()
+		return true
+	}
+	i.closeLocked(os.ErrDeadlineExceeded, true)
+	return true
 }
 
-func (i *Instance) wait() {
-	select {
-	case <-i.timer.C:
-	case <-i.ctx.Done():
+func (i *Instance) checkTimeout() {
+	i.access.Lock()
+	if i.closed.Load() {
+		i.access.Unlock()
+		return
 	}
-	i.CloseWithError(os.ErrDeadlineExceeded)
+	lastActive := time.Duration(i.lastActive.Load())
+	remaining := i.timeout - max(time.Since(i.startTime)-lastActive, 0)
+	if remaining > 0 {
+		i.timer.Reset(remaining)
+		i.access.Unlock()
+		return
+	}
+	i.closeLocked(os.ErrDeadlineExceeded, true)
 }
 
 func (i *Instance) Close() error {
@@ -73,12 +109,26 @@ func (i *Instance) Close() error {
 
 func (i *Instance) CloseWithError(err error) {
 	i.access.Lock()
-	if i.closed {
+	if i.closed.Load() {
 		i.access.Unlock()
 		return
 	}
-	i.closed = true
-	i.timer.Stop()
+	i.closeLocked(err, false)
+}
+
+func (i *Instance) closeLocked(err error, timeout bool) {
+	i.closed.Store(true)
+	if i.timer != nil {
+		i.timer.Stop()
+	}
+	stopCtxWatch := i.stopCtxWatch
+	i.stopCtxWatch = nil
 	i.access.Unlock()
+	if stopCtxWatch != nil {
+		stopCtxWatch()
+	}
 	i.cancelFunc(err)
+	if timeout && i.onTimeout != nil {
+		i.onTimeout()
+	}
 }

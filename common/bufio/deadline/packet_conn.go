@@ -21,11 +21,9 @@ func NewPacketConn(conn N.NetPacketConn) N.NetPacketConn {
 	return NewSerialPacketConn(&PacketConn{NetPacketConn: conn, reader: NewPacketReader(conn)})
 }
 
+// Deprecated: use NewPacketConn instead.
 func NewFallbackPacketConn(conn N.NetPacketConn) N.NetPacketConn {
-	if deadlineConn, isDeadline := conn.(*PacketConn); isDeadline {
-		return deadlineConn
-	}
-	return NewSerialPacketConn(&PacketConn{NetPacketConn: conn, reader: NewFallbackPacketReader(conn)})
+	return NewPacketConn(conn)
 }
 
 func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -40,8 +38,17 @@ func (c *PacketConn) SetReadDeadline(t time.Time) error {
 	return c.reader.SetReadDeadline(t)
 }
 
+func (c *PacketConn) Close() error {
+	_ = c.reader.Close()
+	return c.NetPacketConn.Close()
+}
+
 func (c *PacketConn) ReaderReplaceable() bool {
 	return c.reader.ReaderReplaceable()
+}
+
+func (c *PacketConn) NeedHandshakeForRead() bool {
+	return !c.ReaderReplaceable() || N.NeedHandshakeForReadAny(c.NetPacketConn)
 }
 
 func (c *PacketConn) WriterReplaceable() bool {

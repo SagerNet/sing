@@ -214,6 +214,10 @@ func (c *CachedPacketConn) ReaderReplaceable() bool {
 	return c.taken.Load()
 }
 
+func (c *CachedPacketConn) NeedHandshakeForRead() bool {
+	return !c.taken.Load() || N.NeedHandshakeForReadAny(c.PacketConn)
+}
+
 func (c *CachedPacketConn) WriterReplaceable() bool {
 	return true
 }

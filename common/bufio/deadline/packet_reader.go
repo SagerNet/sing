@@ -1,11 +1,12 @@
 package deadline
 
 import (
+	"io"
 	"net"
 	"os"
+	"sync"
 	"time"
 
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -20,14 +21,22 @@ type PacketReader interface {
 	TimeoutPacketReader
 	N.WithUpstreamReader
 	N.ReaderWithUpstream
+	io.Closer
 }
 
 type packetReader struct {
 	TimeoutPacketReader
-	deadline     common.TypedValue[time.Time]
-	pipeDeadline pipeDeadline
-	result       chan *packetReadResult
-	done         chan struct{}
+	access            sync.Mutex
+	deadlineAccess    sync.Mutex
+	deadline          time.Time
+	reading           bool
+	inDirectRead      bool
+	forwardedDeadline bool
+	closed            bool
+	result            *packetReadResult
+	ready             chan struct{}
+	closeChan         chan struct{}
+	pipeDeadline      pipeDeadline
 }
 
 type packetReadResult struct {
@@ -39,121 +48,198 @@ type packetReadResult struct {
 func NewPacketReader(timeoutReader TimeoutPacketReader) PacketReader {
 	return &packetReader{
 		TimeoutPacketReader: timeoutReader,
+		ready:               make(chan struct{}, 1),
+		closeChan:           make(chan struct{}),
 		pipeDeadline:        makePipeDeadline(),
-		result:              make(chan *packetReadResult, 1),
-		done:                makeFilledChan(),
 	}
+}
+
+// Deprecated: use NewPacketReader instead.
+func NewFallbackPacketReader(timeoutReader TimeoutPacketReader) PacketReader {
+	return NewPacketReader(timeoutReader)
 }
 
 func (r *packetReader) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	select {
-	case result := <-r.result:
-		return r.pipeReturnFrom(result, p)
-	default:
+	buffer := buf.With(p)
+	destination, err := r.ReadPacket(buffer)
+	if err != nil {
+		return
 	}
-	select {
-	case result := <-r.result:
-		return r.pipeReturnFrom(result, p)
-	case <-r.pipeDeadline.wait():
-		return 0, nil, os.ErrDeadlineExceeded
-	case <-r.done:
-		go r.pipeReadFrom(len(p))
+	n = buffer.Len()
+	if buffer.Start() > 0 {
+		copy(p, buffer.Bytes())
 	}
-	select {
-	case result := <-r.result:
-		return r.pipeReturnFrom(result, p)
-	case <-r.pipeDeadline.wait():
-		return 0, nil, os.ErrDeadlineExceeded
-	}
-}
-
-func (r *packetReader) pipeReadFrom(pLen int) {
-	buffer := buf.NewSize(pLen)
-	n, addr, err := r.TimeoutPacketReader.ReadFrom(buffer.FreeBytes())
-	buffer.Truncate(n)
-	r.result <- &packetReadResult{
-		buffer:      buffer,
-		destination: M.SocksaddrFromNet(addr),
-		err:         err,
-	}
-	r.done <- struct{}{}
-}
-
-func (r *packetReader) pipeReturnFrom(result *packetReadResult, p []byte) (n int, addr net.Addr, err error) {
-	n = copy(p, result.buffer.Bytes())
-	if result.destination.IsValid() {
-		if result.destination.IsDomain() {
-			addr = result.destination
+	if destination.IsValid() {
+		if destination.IsDomain() {
+			addr = destination
 		} else {
-			addr = result.destination.UDPAddr()
+			addr = destination.UDPAddr()
 		}
-	}
-	result.buffer.Advance(n)
-	if result.buffer.IsEmpty() {
-		result.buffer.Release()
-		err = result.err
-	} else {
-		r.result <- result
 	}
 	return
 }
 
 func (r *packetReader) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+	r.access.Lock()
+	if r.closed {
+		r.access.Unlock()
+		return M.Socksaddr{}, net.ErrClosed
+	}
+	if r.result != nil {
+		result := r.result
+		r.result = nil
+		select {
+		case <-r.ready:
+		default:
+		}
+		r.access.Unlock()
+		return copyPacketResult(result, buffer)
+	}
+	if !r.reading && r.deadline.IsZero() {
+		r.inDirectRead = true
+		r.access.Unlock()
+		destination, err = r.TimeoutPacketReader.ReadPacket(buffer)
+		r.access.Lock()
+		r.inDirectRead = false
+		clearForwarded := r.forwardedDeadline
+		r.forwardedDeadline = false
+		r.access.Unlock()
+		if clearForwarded {
+			r.deadlineAccess.Lock()
+			r.access.Lock()
+			shouldClear := !r.inDirectRead && !r.closed
+			r.access.Unlock()
+			if shouldClear {
+				_ = r.TimeoutPacketReader.SetReadDeadline(time.Time{})
+			}
+			r.deadlineAccess.Unlock()
+		}
+		return destination, err
+	}
+	deadlineChan := r.pipeDeadline.wait()
 	select {
-	case result := <-r.result:
-		return r.pipeReturnFromBuffer(result, buffer)
+	case <-deadlineChan:
+		r.access.Unlock()
+		return M.Socksaddr{}, os.ErrDeadlineExceeded
 	default:
 	}
-	select {
-	case result := <-r.result:
-		return r.pipeReturnFromBuffer(result, buffer)
-	case <-r.pipeDeadline.wait():
-		return M.Socksaddr{}, os.ErrDeadlineExceeded
-	case <-r.done:
-		go r.pipeReadFrom(buffer.FreeLen())
+	if !r.reading {
+		r.reading = true
+		go r.pipeReadPacket(max(buffer.FreeLen(), buf.UDPBufferSize))
 	}
-	select {
-	case result := <-r.result:
-		return r.pipeReturnFromBuffer(result, buffer)
-	case <-r.pipeDeadline.wait():
-		return M.Socksaddr{}, os.ErrDeadlineExceeded
+	r.access.Unlock()
+
+	for {
+		select {
+		case <-r.ready:
+			r.access.Lock()
+			if r.closed {
+				r.access.Unlock()
+				return M.Socksaddr{}, net.ErrClosed
+			}
+			if r.result != nil {
+				result := r.result
+				r.result = nil
+				r.access.Unlock()
+				return copyPacketResult(result, buffer)
+			}
+			deadlineChan = r.pipeDeadline.wait()
+			r.access.Unlock()
+		case <-deadlineChan:
+			return M.Socksaddr{}, os.ErrDeadlineExceeded
+		case <-r.closeChan:
+			return M.Socksaddr{}, net.ErrClosed
+		}
 	}
 }
 
-func (r *packetReader) pipeReturnFromBuffer(result *packetReadResult, buffer *buf.Buffer) (M.Socksaddr, error) {
-	n, _ := buffer.Write(result.buffer.Bytes())
-	result.buffer.Advance(n)
-	if !result.buffer.IsEmpty() {
-		r.result <- result
-		return result.destination, nil
-	} else {
-		result.buffer.Release()
-		return result.destination, result.err
+func (r *packetReader) pipeReadPacket(bufferSize int) {
+	buffer := buf.NewSize(bufferSize)
+	destination, err := r.TimeoutPacketReader.ReadPacket(buffer)
+	if err != nil {
+		buffer.Release()
+		buffer = nil
 	}
+	r.access.Lock()
+	r.reading = false
+	if r.closed {
+		r.access.Unlock()
+		if buffer != nil {
+			buffer.Release()
+		}
+		return
+	}
+	r.result = &packetReadResult{
+		buffer:      buffer,
+		destination: destination,
+		err:         err,
+	}
+	select {
+	case r.ready <- struct{}{}:
+	default:
+	}
+	r.access.Unlock()
+}
+
+func copyPacketResult(result *packetReadResult, buffer *buf.Buffer) (M.Socksaddr, error) {
+	if result.buffer != nil {
+		_, _ = buffer.Write(result.buffer.Bytes())
+		result.buffer.Release()
+	}
+	return result.destination, result.err
 }
 
 func (r *packetReader) SetReadDeadline(t time.Time) error {
-	r.deadline.Store(t)
+	r.access.Lock()
+	if r.closed {
+		r.access.Unlock()
+		return net.ErrClosed
+	}
+	r.deadline = t
 	r.pipeDeadline.set(t)
+	forward := r.inDirectRead
+	if forward {
+		r.forwardedDeadline = true
+	}
+	r.access.Unlock()
+	if forward {
+		r.deadlineAccess.Lock()
+		r.access.Lock()
+		shouldForward := r.inDirectRead && !r.closed
+		latest := r.deadline
+		r.access.Unlock()
+		if shouldForward {
+			_ = r.TimeoutPacketReader.SetReadDeadline(latest)
+		}
+		r.deadlineAccess.Unlock()
+	}
 	return nil
 }
 
 func (r *packetReader) ReaderReplaceable() bool {
-	select {
-	case <-r.done:
-		r.done <- struct{}{}
-	default:
-		return false
-	}
-	select {
-	case result := <-r.result:
-		r.result <- result
-		return false
-	default:
-	}
-	return r.deadline.Load().IsZero()
+	r.access.Lock()
+	defer r.access.Unlock()
+	return !r.closed && !r.reading && !r.inDirectRead && r.result == nil && r.deadline.IsZero()
 }
 
 func (r *packetReader) UpstreamReader() any {
 	return r.TimeoutPacketReader
+}
+
+func (r *packetReader) Close() error {
+	r.access.Lock()
+	if r.closed {
+		r.access.Unlock()
+		return nil
+	}
+	r.closed = true
+	close(r.closeChan)
+	r.pipeDeadline.set(time.Time{})
+	result := r.result
+	r.result = nil
+	r.access.Unlock()
+	if result != nil && result.buffer != nil {
+		result.buffer.Release()
+	}
+	return nil
 }

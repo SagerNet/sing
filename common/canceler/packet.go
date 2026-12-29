@@ -2,6 +2,7 @@ package canceler
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -18,7 +19,9 @@ type PacketConn interface {
 
 type TimerPacketConn struct {
 	N.PacketConn
-	instance *Instance
+	instance  *Instance
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func NewPacketConn(ctx context.Context, conn N.PacketConn, timeout time.Duration) (context.Context, N.PacketConn) {
@@ -31,13 +34,23 @@ func NewPacketConn(ctx context.Context, conn N.PacketConn, timeout time.Duration
 			return ctx, conn
 		}
 	}
-	err := conn.SetReadDeadline(time.Time{})
-	if err == nil {
-		return NewTimeoutPacketConn(ctx, conn, timeout)
+	return NewTimerPacketConn(ctx, conn, timeout)
+}
+
+func NewTimerPacketConn(ctx context.Context, conn N.PacketConn, timeout time.Duration) (context.Context, PacketConn) {
+	childCtx, cancel := context.WithCancelCause(ctx)
+	packetConn := &TimerPacketConn{
+		PacketConn: conn,
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	instance := New(ctx, cancel, timeout)
-	return ctx, &TimerPacketConn{conn, instance}
+	packetConn.instance = newInstance(ctx, cancel, timeout, func() {
+		_ = packetConn.closeConn()
+	})
+	return childCtx, packetConn
+}
+
+// Deprecated: use NewPacketConn or NewTimerPacketConn instead.
+func NewTimeoutPacketConn(ctx context.Context, conn N.PacketConn, timeout time.Duration) (context.Context, PacketConn) {
+	return NewTimerPacketConn(ctx, conn, timeout)
 }
 
 func (c *TimerPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
@@ -64,11 +77,16 @@ func (c *TimerPacketConn) SetTimeout(timeout time.Duration) bool {
 	return c.instance.SetTimeout(timeout)
 }
 
+func (c *TimerPacketConn) closeConn() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.PacketConn.Close()
+	})
+	return c.closeErr
+}
+
 func (c *TimerPacketConn) Close() error {
-	return common.Close(
-		c.PacketConn,
-		c.instance,
-	)
+	_ = c.instance.Close()
+	return c.closeConn()
 }
 
 func (c *TimerPacketConn) Upstream() any {

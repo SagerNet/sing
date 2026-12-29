@@ -78,6 +78,13 @@ func (c *SerialPacketConn) Upstream() any {
 	return c.NetPacketConn
 }
 
+func (c *SerialPacketConn) ReaderReplaceable() bool {
+	if upstream, isUpstream := c.NetPacketConn.(N.ReaderWithUpstream); isUpstream {
+		return upstream.ReaderReplaceable()
+	}
+	return false
+}
+
 func (c *SerialPacketConn) WriterReplaceable() bool {
 	return true
 }

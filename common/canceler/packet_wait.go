@@ -3,13 +3,20 @@ package canceler
 import (
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
-	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
-type timerPackerReadWaiter struct {
-	*TimerPacketConn
+var (
+	_ N.PacketReadWaitCreator               = (*TimerPacketConn)(nil)
+	_ N.PacketBatchReadWaitCreator          = (*TimerPacketConn)(nil)
+	_ N.ConnectedPacketBatchReadWaitCreator = (*TimerPacketConn)(nil)
+	_ N.PacketBatchWriteCreator             = (*TimerPacketConn)(nil)
+	_ N.ConnectedPacketBatchWriteCreator    = (*TimerPacketConn)(nil)
+)
+
+type timerPacketReadWaiter struct {
+	instance   *Instance
 	readWaiter N.PacketReadWaiter
 }
 
@@ -18,14 +25,14 @@ func (c *TimerPacketConn) CreateReadWaiter() (N.PacketReadWaiter, bool) {
 	if !isReadWaiter {
 		return nil, false
 	}
-	return &timerPackerReadWaiter{c, readWaiter}, true
+	return &timerPacketReadWaiter{c.instance, readWaiter}, true
 }
 
-func (w *timerPackerReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+func (w *timerPacketReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
 	return w.readWaiter.InitializeReadWaiter(options)
 }
 
-func (w *timerPackerReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
+func (w *timerPacketReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
 	buffer, destination, err = w.readWaiter.WaitReadPacket()
 	if err == nil {
 		w.instance.Update()
@@ -33,35 +40,114 @@ func (w *timerPackerReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destinatio
 	return
 }
 
-type timeoutPacketReadWaiter struct {
-	*TimeoutPacketConn
-	readWaiter N.PacketReadWaiter
+func (w *timerPacketReadWaiter) Upstream() any {
+	return w.readWaiter
 }
 
-func (c *TimeoutPacketConn) CreateReadWaiter() (N.PacketReadWaiter, bool) {
-	readWaiter, isReadWaiter := bufio.CreatePacketReadWaiter(c.PacketConn)
+type timerPacketBatchReadWaiter struct {
+	instance   *Instance
+	readWaiter N.PacketBatchReadWaiter
+}
+
+func (c *TimerPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	readWaiter, isReadWaiter := bufio.CreatePacketBatchReadWaiter(c.PacketConn)
 	if !isReadWaiter {
 		return nil, false
 	}
-	return &timeoutPacketReadWaiter{c, readWaiter}, true
+	return &timerPacketBatchReadWaiter{c.instance, readWaiter}, true
 }
 
-func (w *timeoutPacketReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+func (w *timerPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
 	return w.readWaiter.InitializeReadWaiter(options)
 }
 
-func (w *timeoutPacketReadWaiter) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
-	for {
-		err = w.setReadDeadline()
-		if err != nil {
-			return
-		}
-		buffer, destination, err = w.readWaiter.WaitReadPacket()
-		if err == nil {
-			w.updateActive()
-			return
-		} else if !E.IsTimeout(err) || w.handleReadTimeout(err) {
-			return
-		}
+func (w *timerPacketBatchReadWaiter) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
+	buffers, destinations, err = w.readWaiter.WaitReadPackets()
+	if err == nil {
+		w.instance.Update()
 	}
+	return
+}
+
+func (w *timerPacketBatchReadWaiter) Upstream() any {
+	return w.readWaiter
+}
+
+type timerConnectedPacketBatchReadWaiter struct {
+	instance   *Instance
+	readWaiter N.ConnectedPacketBatchReadWaiter
+}
+
+func (c *TimerPacketConn) CreateConnectedPacketBatchReadWaiter() (N.ConnectedPacketBatchReadWaiter, bool) {
+	readWaiter, isReadWaiter := bufio.CreateConnectedPacketBatchReadWaiter(c.PacketConn)
+	if !isReadWaiter {
+		return nil, false
+	}
+	return &timerConnectedPacketBatchReadWaiter{c.instance, readWaiter}, true
+}
+
+func (w *timerConnectedPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	return w.readWaiter.InitializeReadWaiter(options)
+}
+
+func (w *timerConnectedPacketBatchReadWaiter) WaitReadConnectedPackets() (buffers []*buf.Buffer, destination M.Socksaddr, err error) {
+	buffers, destination, err = w.readWaiter.WaitReadConnectedPackets()
+	if err == nil {
+		w.instance.Update()
+	}
+	return
+}
+
+func (w *timerConnectedPacketBatchReadWaiter) Upstream() any {
+	return w.readWaiter
+}
+
+type timerPacketBatchWriter struct {
+	instance *Instance
+	writer   N.PacketBatchWriter
+}
+
+func (c *TimerPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	writer, created := bufio.CreatePacketBatchWriter(c.PacketConn)
+	if !created {
+		return nil, false
+	}
+	return &timerPacketBatchWriter{c.instance, writer}, true
+}
+
+func (w *timerPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	err := w.writer.WritePacketBatch(buffers, destinations)
+	if err == nil {
+		w.instance.Update()
+	}
+	return err
+}
+
+func (w *timerPacketBatchWriter) Upstream() any {
+	return w.writer
+}
+
+type timerConnectedPacketBatchWriter struct {
+	instance *Instance
+	writer   N.ConnectedPacketBatchWriter
+}
+
+func (c *TimerPacketConn) CreateConnectedPacketBatchWriter() (N.ConnectedPacketBatchWriter, bool) {
+	writer, created := bufio.CreateConnectedPacketBatchWriter(c.PacketConn)
+	if !created {
+		return nil, false
+	}
+	return &timerConnectedPacketBatchWriter{c.instance, writer}, true
+}
+
+func (w *timerConnectedPacketBatchWriter) WriteConnectedPacketBatch(buffers []*buf.Buffer) error {
+	err := w.writer.WriteConnectedPacketBatch(buffers)
+	if err == nil {
+		w.instance.Update()
+	}
+	return err
+}
+
+func (w *timerConnectedPacketBatchWriter) Upstream() any {
+	return w.writer
 }
