@@ -51,7 +51,9 @@ func (o ReadWaitOptions) Copy(buffer *buf.Buffer) *buf.Buffer {
 }
 
 func (o ReadWaitOptions) NewBuffer() *buf.Buffer {
-	bufferSize := buf.BufferSize
+	// The headroom is reserved below, so it must be added to the size: taking
+	// it out of the default buffer shortened every read by that many bytes.
+	bufferSize := buf.BufferSize + o.FrontHeadroom + o.RearHeadroom
 	if o.IncreaseBuffer {
 		if o.MTU > 0 {
 			bufferSize = o.MTU + o.ReadOverhead + o.FrontHeadroom + o.RearHeadroom
@@ -82,7 +84,7 @@ func (o ReadWaitOptions) NewBuffer() *buf.Buffer {
 }
 
 func (o ReadWaitOptions) NewPacketBuffer() *buf.Buffer {
-	bufferSize := buf.UDPBufferSize
+	bufferSize := buf.UDPBufferSize + o.FrontHeadroom + o.RearHeadroom
 	if o.MTU > 0 {
 		bufferSize = o.MTU + o.ReadOverhead + o.FrontHeadroom + o.RearHeadroom
 	}
