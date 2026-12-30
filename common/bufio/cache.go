@@ -182,6 +182,9 @@ func (c *CachedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksad
 	if packet != nil {
 		defer packet.Buffer.Release()
 		defer N.PutPacketBuffer(packet)
+		if packet.Buffer.Len() > buffer.FreeLen() {
+			return packet.Destination, io.ErrShortBuffer
+		}
 		_, err = buffer.Write(packet.Buffer.Bytes())
 		return packet.Destination, err
 	}
