@@ -29,9 +29,13 @@ func HandleConnectionEx(
 	source M.Socksaddr,
 	onClose N.CloseHandlerFunc,
 ) error {
+	var keepAlive bool
 	for {
 		request, err := reader.ReadRequest()
 		if err != nil {
+			if keepAlive && errors.Is(err, io.EOF) {
+				break
+			}
 			if errors.Is(err, errHeaderTooLarge) {
 				_, writeErr := io.WriteString(conn, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n431 Request Header Fields Too Large")
 				return E.Errors(err, writeErr)
@@ -44,7 +48,7 @@ func HandleConnectionEx(
 			if authOk {
 				ctx = auth.ContextWithUser(ctx, username)
 			} else {
-				keepAlive := !(request.ProtoMajor == 1 && request.ProtoMinor == 0) && strings.TrimSpace(strings.ToLower(request.Header.Get("Proxy-Connection"))) == "keep-alive" && request.ContentLength == 0
+				keepAlive = !(request.ProtoMajor == 1 && request.ProtoMinor == 0) && strings.TrimSpace(strings.ToLower(request.Header.Get("Proxy-Connection"))) == "keep-alive" && request.ContentLength == 0
 				// Since no one else is using the library, use a fixed realm until rewritten
 				headers := []string{"Proxy-Authenticate", `Basic realm="sing-box", charset="UTF-8"`}
 				if !keepAlive {
@@ -120,22 +124,36 @@ func HandleConnectionEx(
 			}()
 			err = request.Write(serverConn)
 			if err != nil {
+				serverConn.Close()
 				return E.Cause(err, "http: write upgrade request")
 			}
 			if reader.Buffered() > 0 {
 				_, err = io.CopyN(serverConn, reader, int64(reader.Buffered()))
 				if err != nil {
+					serverConn.Close()
 					return err
 				}
 			}
-			return bufio.CopyConn(ctx, conn, serverConn)
+			err = bufio.CopyConn(ctx, conn, serverConn)
+			if onClose != nil {
+				onClose(err)
+			}
+			return nil
 		} else {
-			err = handleHTTPConnection(ctx, handler, conn, request, source)
+			keepAlive, err = handleHTTPConnection(ctx, handler, conn, request, source)
 			if err != nil {
 				return err
 			}
+			if !keepAlive {
+				break
+			}
 		}
 	}
+	err := conn.Close()
+	if onClose != nil {
+		onClose(err)
+	}
+	return nil
 }
 
 func handleHTTPConnection(
@@ -143,7 +161,7 @@ func handleHTTPConnection(
 	handler N.TCPConnectionHandlerEx,
 	conn net.Conn,
 	request *http.Request, source M.Socksaddr,
-) error {
+) (bool, error) {
 	keepAlive := request.ProtoAtLeast(1, 1) && strings.TrimSpace(strings.ToLower(request.Header.Get("Proxy-Connection"))) == "keep-alive"
 	request.RequestURI = ""
 
@@ -157,7 +175,7 @@ func handleHTTPConnection(
 	}
 
 	if request.URL.Scheme == "" || request.URL.Host == "" {
-		return responseWith(request, http.StatusBadRequest).Write(conn)
+		return keepAlive, responseWith(request, http.StatusBadRequest).Write(conn)
 	}
 
 	var body *requestBody
@@ -186,7 +204,7 @@ func handleHTTPConnection(
 	response, err := httpClient.Do(request.WithContext(requestCtx))
 	if err != nil {
 		cancel()
-		return E.Errors(innerErr.Load(), err, responseWith(request, http.StatusBadGateway).Write(conn))
+		return false, E.Errors(innerErr.Load(), err, responseWith(request, http.StatusBadGateway).Write(conn))
 	}
 
 	removeHopByHopHeaders(response.Header)
@@ -209,7 +227,7 @@ func handleHTTPConnection(
 	err = response.Write(conn)
 	if err != nil {
 		cancel()
-		return E.Errors(innerErr.Load(), err)
+		return false, E.Errors(innerErr.Load(), err)
 	}
 
 	cancel()
@@ -217,14 +235,11 @@ func handleHTTPConnection(
 		var drained bool
 		drained, err = body.discard()
 		if err != nil {
-			return E.Cause(err, "http: discard request body")
+			return false, E.Cause(err, "http: discard request body")
 		}
 		keepAlive = drained
 	}
-	if !keepAlive {
-		return conn.Close()
-	}
-	return nil
+	return keepAlive, nil
 }
 
 const maxDiscardRequestBody = 256 << 10

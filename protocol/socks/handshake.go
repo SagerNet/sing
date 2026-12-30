@@ -249,6 +249,7 @@ func HandleConnectionEx(
 				Bind:      M.SocksaddrFromNet(udpConn.LocalAddr()).Unwrap(),
 			})
 			if err != nil {
+				_ = udpConn.Close()
 				return E.Cause(err, "socks5: write response")
 			}
 			serverConn := bufio.NewServerPacketConn(udpConn)
@@ -266,6 +267,7 @@ func HandleConnectionEx(
 			var destination M.Socksaddr
 			destination, err = socksPacketConn.ReadPacket(firstPacket)
 			if err != nil {
+				firstPacket.Release()
 				_ = socksPacketConn.Close()
 				return E.Cause(err, "socks5: read first packet")
 			}
