@@ -170,7 +170,11 @@ type conn struct {
 func (c *conn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error) {
 	select {
 	case p := <-c.data:
-		_, err = buffer.ReadOnceFrom(p.data)
+		if p.data.Len() > buffer.FreeLen() {
+			err = io.ErrShortBuffer
+		} else {
+			_, err = buffer.Write(p.data.Bytes())
+		}
 		p.data.Release()
 		return p.destination, err
 	case <-c.ctx.Done():
