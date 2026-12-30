@@ -1,6 +1,8 @@
 package bufio
 
 import (
+	"errors"
+	"io"
 	"syscall"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -48,29 +50,36 @@ func splice(source syscall.RawConn, sourceReader N.SyscallReader, destination sy
 	}
 	for {
 		err = source.Read(readFunc)
-		if readErr != nil {
+		if err == nil {
 			err = readErr
 		}
 		if err != nil {
-			if sourceReader != nil {
-				newBuffer, newErr := sourceReader.HandleSyscallReadError(err)
-				if newErr != nil {
-					err = newErr
-				} else {
-					err = nil
-					if len(newBuffer) > 0 {
-						readN, readErr = unix.Write(pipeFDs[1], newBuffer)
-						if readErr != nil {
-							err = E.Cause(err, "write handled data")
-						}
-					}
+			if sourceReader == nil {
+				if !notFirstTime && E.IsMulti(err, unix.EINVAL, unix.ENOSYS) {
+					handed = false
+					return
 				}
-			} else if !notFirstTime && E.IsMulti(err, unix.EINVAL, unix.ENOSYS) {
-				handed = false
+				err = E.Cause(err, "splice read")
 				return
 			}
-			err = E.Cause(err, "splice read")
-			return
+			var newBuffer []byte
+			newBuffer, err = sourceReader.HandleSyscallReadError(err)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					err = nil
+					return
+				}
+				err = E.Cause(err, "splice read")
+				return
+			}
+			if len(newBuffer) == 0 {
+				continue
+			}
+			readN, err = unix.Write(pipeFDs[1], newBuffer)
+			if err != nil {
+				err = E.Cause(err, "write handled data")
+				return
+			}
 		}
 		if readN == 0 {
 			return
@@ -80,7 +89,7 @@ func splice(source syscall.RawConn, sourceReader N.SyscallReader, destination sy
 		}
 		writeSize = readN
 		err = destination.Write(writeFunc)
-		if writeErr != nil {
+		if err == nil {
 			err = writeErr
 		}
 		written := int64(readN - writeSize)
